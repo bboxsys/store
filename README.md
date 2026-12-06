@@ -21,6 +21,9 @@ go get github.com/bboxsys/store
 | **Queries** | Prefix scans with filters, pagination, counting and find-one |
 | **Streaming** | Walk large result sets without loading them into memory |
 | **Bulk** | Store a slice, delete many keys, or delete by prefix |
+| **Transactions** | Several reads and writes in one Badger transaction, with raw byte values, range and reverse scans |
+| **Sequences** | Increasing numbers that survive a restart |
+| **Key segments** | Escaping for key segments that come from outside the program |
 | **Expiry** | Per-record time-to-live and a user metadata byte |
 | **Metrics** | Size and operation metrics for the open database |
 
@@ -62,7 +65,8 @@ zerolog, tagged with `Options.Application` and `Options.Component`.
 ## Documentation
 
 - [Store guide](docs/store-guide.md): CRUD, scoped operations, queries and
-  filters, streaming, pagination, TTL and metadata, metrics.
+  filters, streaming, pagination, TTL and metadata, transactions,
+  sequences, key segments, metrics.
 - [Benchmarks](BENCHMARKS.md): running them and comparing against a
   baseline.
 

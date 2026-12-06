@@ -12,6 +12,9 @@ The `store` package provides a key-value data store backed by BadgerDB with buil
 - [Counting](#counting)
 - [Batch and Bulk Operations](#batch-and-bulk-operations)
 - [TTL and Metadata](#ttl-and-metadata)
+- [Transactions](#transactions)
+- [Sequences](#sequences)
+- [Key Segments](#key-segments)
 - [Metrics](#metrics)
 - [Key Format Reference](#key-format-reference)
 
@@ -368,6 +371,118 @@ err = s.GetByMeta(MetaPending, &pending)
 // Delete by metadata byte
 err = s.DeleteByMeta(MetaPending)
 ```
+
+---
+
+## Transactions
+
+`Update` and `View` run a function in one Badger transaction. Every write in
+an `Update` becomes visible together, or none does when the function
+returns an error. A `View` reads one snapshot. Values are raw bytes, so a
+transaction can hold JSON records and binary values (vectors, counters)
+side by side.
+
+```go
+err := s.Update(func(tx *store.Tx) error {
+    if err := tx.PutJSON("acct:doc:d1", &doc); err != nil {
+        return err
+    }
+    if err := tx.Put("acct:vec:d1:000000", vectorBytes); err != nil {
+        return err
+    }
+    return tx.Delete("acct:pending:d1")
+})
+```
+
+| Method | Does |
+|--------|------|
+| `Get(key) ([]byte, error)` | A copy of the value; `badger.ErrKeyNotFound` when missing |
+| `GetJSON(key, v)` | Unmarshal the value into `v` |
+| `Has(key) (bool, error)` | Whether the key exists, without reading the value |
+| `Put(key, value)`, `PutJSON(key, v)`, `PutWithTTL(key, value, ttl)` | Write |
+| `Delete(key)` | Remove; a missing key is not an error |
+| `Scan(opts, fn)` | Visit keys in order |
+
+A `Tx` is valid only inside its function. `Put` keeps a reference to the
+value until the transaction ends; do not change it afterwards.
+
+`Update` fails with `badger.ErrConflict` when a key the function read was
+written by another transaction that committed first. It does not retry; run
+it again if the function is safe to repeat. A transaction that grows past
+Badger's size limit fails with `badger.ErrTxnTooBig` on the write that
+crossed it. At the default options a document of 2 MiB in 1,700 chunks,
+with a few index keys per chunk, fits in one transaction.
+
+### Scan
+
+```go
+err := s.View(func(tx *store.Tx) error {
+    return tx.Scan(store.ScanOptions{
+        Prefix:  "acct:doctime:lab:",
+        Start:   "acct:doctime:lab:" + from,
+        End:     "acct:doctime:lab:" + to,
+        Reverse: true,
+        Limit:   50,
+    }, func(key string, value []byte) error {
+        // value is valid only until this function returns
+        return nil
+    })
+})
+```
+
+- `Prefix` is taken verbatim: include the trailing `:` to mean one segment.
+- `Start` and `End` bound the half-open range `[Start, End)` of whole keys,
+  not of the part after the prefix. Either may be empty.
+- `Reverse` visits keys in descending order. `KeysOnly` skips reading
+  values and passes `nil`. `Limit` stops after that many keys.
+- The callback returns `store.ErrStop` to end the scan early without an
+  error.
+- To page forward, start the next page at the last key with a zero byte
+  appended; to page backward, end it at the last key.
+- Inside an `Update`, do not write keys the scan has yet to reach: collect
+  them and write after `Scan` returns.
+
+---
+
+## Sequences
+
+A `Sequence` hands out increasing numbers that survive a restart, such as
+the numbers of a change log.
+
+```go
+seq, err := s.Sequence("acct:seq:changes", 100)
+n, err := seq.Next() // 1, 2, 3, ...
+err = seq.Release()
+```
+
+- Numbers start at 1, so 0 can mean "none".
+- Numbers are leased in blocks of `bandwidth`. `Release`, or `Close` on the
+  store, returns the unused part, so the next process continues without a
+  gap. A crash leaves a gap but never a repeat.
+- A number is taken outside any transaction: a transaction that takes one
+  and then fails leaves a gap.
+- The lease is stored at the sequence's key as 8 binary bytes. Keep that
+  key out of any prefix that is read as JSON.
+
+---
+
+## Key Segments
+
+A key segment that comes from outside the program (an external id, a tag,
+a file name) may contain `:`, which would shift every segment after it.
+Escape such segments:
+
+```go
+key := store.JoinKey(accountID, "tag", tag, docID) // escapes each segment
+parts, err := store.SplitKey(key)                  // and back
+seg := store.EscapeKeySegment("a:b")                // "a%3Ab"
+s, err := store.UnescapeKeySegment(seg)
+```
+
+Only `%` and `:` are escaped, as `%25` and `%3A`, so a segment without
+either is unchanged. Escaping does not keep the sort order of segments that
+contain them; segments that must sort (timestamps, sequence numbers) should
+be fixed-width digits.
 
 ---
 

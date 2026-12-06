@@ -42,6 +42,8 @@ type Store struct {
 	putOps    atomic.Int64
 	getOps    atomic.Int64
 	deleteOps atomic.Int64
+	seqMu     sync.Mutex
+	sequences map[*Sequence]struct{}
 }
 
 // Options configures a Store. Application and Component are only used to
@@ -136,9 +138,10 @@ func NewStore(options *Options) (*Store, error) {
 	return &store, nil
 }
 
-// Close closes the underlying database.
+// Close releases every open Sequence and closes the underlying database.
 func (store *Store) Close() error {
-	return store.DB.Close()
+	seqErr := store.releaseSequences()
+	return errors.Join(seqErr, store.DB.Close())
 }
 
 // GetKeyExists reports whether the raw value stored at key is "true". A missing

@@ -23,10 +23,22 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
   `GetWithQuery`/`ListScopedWithQuery` return every match. Paginated API
   endpoints stream + `GetCount`.
 - There is no exported ErrNotFound: callers compare
-  `badger.ErrKeyNotFound`. `Store.DB` is public; consumers may run raw
-  `DB.View/Update` transactions. Avoid TOCTOU: collect
+  `badger.ErrKeyNotFound`. Multi-key writes that must land together go
+  through `Store.Update` (`Tx`: Get, Put, Delete, Scan over raw bytes);
+  consistent reads through `Store.View`. `Store.DB` stays public, but
+  prefer `Tx` to raw `DB.View/Update`. Avoid TOCTOU: collect
   keys inside one View, then `DeleteKeys` (which already handles
   `badger.ErrTxnTooBig` by committing and retrying).
+- `Tx.Scan` bounds are whole keys (`[Start, End)`), not suffixes after
+  `Prefix`; reverse scans step over the bound key themselves because a
+  Badger reverse iterator with `Prefix` set stops on the first key outside
+  it. `TestScanMatchesModel` checks every combination against a sorted
+  slice; keep it passing.
+- `Sequence` numbers start at 1 (Badger's start at 0). The lease is binary
+  and must live outside any prefix read as JSON. `Close` releases open
+  sequences.
+- `EscapeKeySegment`/`JoinKey` escape only `%` and `:` so existing keys are
+  unchanged. Do not widen the escaped set: that would change stored keys.
 - Logging goes through the 4-method `store.Logger` interface
   (Debug/Info/Warn/Error, string arg). Nil Logger gets a zerolog console
   logger tagged with Options.Application/Component; `NewZerologLogger`
