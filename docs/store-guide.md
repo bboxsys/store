@@ -15,6 +15,7 @@ The `store` package provides a key-value data store backed by BadgerDB with buil
 - [Transactions](#transactions)
 - [Sequences](#sequences)
 - [Key Segments](#key-segments)
+- [Backup and Restore](#backup-and-restore)
 - [Metrics](#metrics)
 - [Key Format Reference](#key-format-reference)
 
@@ -483,6 +484,62 @@ Only `%` and `:` are escaped, as `%25` and `%3A`, so a segment without
 either is unchanged. Escaping does not keep the sort order of segments that
 contain them; segments that must sort (timestamps, sequence numbers) should
 be fixed-width digits.
+
+---
+
+## Backup and Restore
+
+`Backup` writes the whole store to an `io.Writer` while the store stays
+open and in use. `Load` reads it into a store on a new directory.
+
+```go
+// On the running store.
+f, err := os.Create("/backups/data.bak")
+err = s.Backup(f) // any io.Writer: a file, an HTTP response, a gzip.Writer
+err = f.Close()
+
+// Restore: a store on a new directory, then Load.
+in, err := os.Open("/backups/data.bak")
+fresh, err := store.NewStore(&store.Options{Location: "/var/lib/myapp/data.db"})
+err = fresh.Load(in)
+```
+
+- **One snapshot.** `Backup` reads through a single read transaction, so
+  an `Update` that commits while it runs is in the backup whole or not at
+  all.
+- **Everything.** The backup is of the database, not of the prefixes read
+  as JSON: raw and binary values, sequence leases, TTLs and user meta bytes
+  are in it. Deleted and expired keys stay deleted.
+- **Checked.** The backup has a header, a checksum on every block of about
+  1 MiB and an end marker. `Load` returns an error that wraps
+  `store.ErrInvalidBackup` for input that is not a backup, is cut short
+  anywhere, or is damaged. When `Backup` returns an error, what the writer
+  received is not a backup.
+- **Into an empty store only.** `Load` returns `store.ErrNotEmpty`, before
+  it reads anything, on a store that holds any key, deleted and expired
+  ones included. A backup carries Badger's version of each key and Badger
+  keeps the newest, so a load over existing keys would not replace them.
+- **Alone.** Nothing else may use the store while `Load` runs. When `Load`
+  fails the store may hold part of the backup: close it, remove its
+  directory and load into a new one.
+- **Sequences.** A restored `Sequence` continues from the lease in the
+  backup. It never repeats a number handed out before the backup began,
+  and may skip up to one `bandwidth` of numbers. Numbers the source handed
+  out after the backup are unknown to the restored store and can be handed
+  out again; a consumer that recorded such a number elsewhere must expect
+  that.
+- **TTLs** are absolute times: a key that expired between the backup and
+  the restore is gone in the restored store.
+- **Size.** The backup is not compressed; wrap the writer to compress or
+  encrypt. Overwritten values that Badger has not compacted away yet are
+  written too, so a backup can be larger than the live data.
+- **Format.** The store's own frame around Badger's backup stream. `Load`
+  reads it; the `badger` command-line tool does not.
+
+`Backup` holds its read transaction until it returns, so a slow writer
+delays the reclaiming of overwritten data for that long. Both return
+`badger.ErrDBClosed` on a closed store. `Load` counts as one put in the
+operation metrics; `Backup`, like the prefix reads, is not counted.
 
 ---
 

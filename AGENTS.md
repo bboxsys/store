@@ -39,6 +39,18 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
   sequences.
 - `EscapeKeySegment`/`JoinKey` escape only `%` and `:` so existing keys are
   unchanged. Do not widen the escaped set: that would change stored keys.
+- `Backup` writes Badger's stream backup inside the store's own frame
+  (`backup.go`: header, CRC-chained blocks, end marker), because Badger's
+  stream alone loads without an error when cut between two lists and
+  crashes `DB.Load` on a damaged length. The frame is a CONTRACT with every
+  backup already written: a change needs a new version in `backupMagic`,
+  and `Load` must go on reading the old one. Keep `stream.NumGo = 1`: each
+  goroutine of a Badger stream reads through its own transaction, so more
+  than one tears the snapshot (`TestBackupUnderConcurrentWrites` catches
+  that on most runs). Keep `rememberUnreadKeys`: Badger skips a key it
+  cannot read and reports success. `Load` refuses a store that is not
+  empty because Badger keeps the newest version of a key, so loading over
+  existing keys would not replace them.
 - Logging goes through the 4-method `store.Logger` interface
   (Debug/Info/Warn/Error, string arg). Nil Logger gets a zerolog console
   logger tagged with Options.Application/Component; `NewZerologLogger`

@@ -25,6 +25,7 @@ go get github.com/bboxsys/store
 | **Sequences** | Increasing numbers that survive a restart |
 | **Key segments** | Escaping for key segments that come from outside the program |
 | **Expiry** | Per-record time-to-live and a user metadata byte |
+| **Backup** | A consistent snapshot of the open store to any writer, checked when it is loaded into a new store |
 | **Metrics** | Size and operation metrics for the open database |
 
 ## Usage
@@ -66,7 +67,7 @@ zerolog, tagged with `Options.Application` and `Options.Component`.
 
 - [Store guide](docs/store-guide.md): CRUD, scoped operations, queries and
   filters, streaming, pagination, TTL and metadata, transactions,
-  sequences, key segments, metrics.
+  sequences, key segments, backup and restore, metrics.
 - [Benchmarks](BENCHMARKS.md): running them and comparing against a
   baseline.
 
