@@ -18,7 +18,7 @@ import (
 // both as sparse files, so their apparent sizes say nothing of the disk.
 // SizeLsm is the tables' files (.sst), SizeVLog the value log's (.vlog),
 // SizeTotal every file of the store's directory, the memory tables' logs
-// and the manifest included.
+// and the manifest included, and the directory itself, as du counts it.
 //
 // NumKeys is an estimate, the sum of the key counts in Badger's table
 // index: every version of a key and every delete marker counts until a
@@ -104,7 +104,7 @@ func (s *Store) CollectMetrics() *Metrics {
 
 // fileSizes walks the database's directories and adds up the bytes their
 // files take on disk: those of the tables, of the value log, and of every
-// file. A file removed during the walk (a table a compaction replaced) is
+// file and directory. A file removed during the walk (a table a compaction replaced) is
 // left out.
 func fileSizes(opts badger.Options) (lsm, vlog, total int64) {
 	if opts.InMemory {
@@ -119,7 +119,7 @@ func fileSizes(opts badger.Options) (lsm, vlog, total int64) {
 			continue
 		}
 		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || !d.Type().IsRegular() {
+			if err != nil || !(d.Type().IsRegular() || d.IsDir()) {
 				return nil
 			}
 			info, err := d.Info()
@@ -127,6 +127,10 @@ func fileSizes(opts badger.Options) (lsm, vlog, total int64) {
 				return nil
 			}
 			n := allocatedBytes(info)
+			if d.IsDir() {
+				total += n // as du counts the directories themselves
+				return nil
+			}
 			switch filepath.Ext(path) {
 			case ".sst":
 				lsm += n
