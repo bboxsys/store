@@ -44,16 +44,39 @@ type Store struct {
 	deleteOps atomic.Int64
 	seqMu     sync.Mutex
 	sequences map[*Sequence]struct{}
+
+	// valueThreshold is Badger's value threshold as the store was opened
+	// with it; zero for a Store not built by NewStore.
+	valueThreshold int64
 }
 
 // Options configures a Store. Application and Component are only used to
 // tag the default logger when Logger is nil.
+//
+// SyncWrites makes every commit return only once it is synced to disk.
+// Without it a commit returns once it is in the memory table and its log,
+// which the operating system writes back when it chooses: a process that
+// dies loses nothing, but a machine that stops can lose the last seconds
+// of commits. With it each commit costs a sync of the logs, about a
+// millisecond on an SSD.
+//
+// ValueThreshold is the size in bytes from which a value is kept in the
+// value log instead of in the tables beside its key. Zero keeps Badger's
+// default of 1 MiB, which keeps every value of a JSON store in the
+// tables; a lower threshold keeps reads of keys alone (KeysOnly scans,
+// counts) from reading the large values, at the price of a value log that
+// needs StartGC to give back the space of values overwritten or deleted.
+// The threshold applies when a value is written: a store opened with
+// another threshold keeps the values already written where they are.
+// Badger refuses a threshold above 1 MiB.
 type Options struct {
 	Location       string `json:"location"`
 	Application    string `json:"application"`
 	Component      string `json:"component"`
 	IndexCacheSize int64  `json:"index_cache_size"`
 	BlockCacheSize int64  `json:"block_cache_size"`
+	SyncWrites     bool   `json:"sync_writes"`
+	ValueThreshold int64  `json:"value_threshold"`
 	Logger         Logger `json:"-"`
 }
 
@@ -114,28 +137,70 @@ func defaultLogger(application, component string) Logger {
 
 // NewStore opens (creating if needed) the BadgerDB at options.Location.
 func NewStore(options *Options) (*Store, error) {
-	store := Store{}
-	store.Logger = options.Logger
-	if store.Logger == nil {
-		store.Logger = defaultLogger(options.Application, options.Component)
+	logger := storeLogger(options)
+	return openStore(options, logger, badgerOptions(options, logger))
+}
+
+func storeLogger(options *Options) Logger {
+	if options.Logger != nil {
+		return options.Logger
 	}
+	return defaultLogger(options.Application, options.Component)
+}
+
+// badgerOptions turns options into Badger's.
+func badgerOptions(options *Options, logger Logger) badger.Options {
 	opts := badger.DefaultOptions(options.Location)
 	opts.Dir = options.Location
 	opts.ValueDir = opts.Dir
-	opts.Logger = NewBadgerLogger(store.Logger)
+	opts.Logger = NewBadgerLogger(logger)
 	if options.IndexCacheSize > 0 {
 		opts.IndexCacheSize = options.IndexCacheSize
 	}
 	if options.BlockCacheSize > 0 {
 		opts.BlockCacheSize = options.BlockCacheSize
 	}
+	opts.SyncWrites = options.SyncWrites
+	if options.ValueThreshold > 0 {
+		opts.ValueThreshold = options.ValueThreshold
+	}
+	return opts
+}
+
+func openStore(options *Options, logger Logger, opts badger.Options) (*Store, error) {
+	store := Store{Logger: logger}
 	db, err := badger.Open(opts)
 	if err != nil {
 		return &store, err
 	}
 	store.DB = db
 	store.Location = options.Location
+	store.valueThreshold = db.Opts().ValueThreshold
 	return &store, nil
+}
+
+// ErrTxnTooBig is returned by the Put or Delete that takes a transaction
+// past Badger's limits on the entries or bytes of one transaction. It is
+// badger.ErrTxnTooBig: errors.Is matches either.
+var ErrTxnTooBig = badger.ErrTxnTooBig
+
+// EntrySize is what one write counts against a transaction's byte limit,
+// by Badger's own estimate under this store's value threshold: a Put of
+// key with an n-byte value, or with n = 0 a Delete of key. A value at or
+// above the threshold counts as a pointer into the value log. Sum it over
+// the writes still to come and ask Tx.Fits.
+func (store *Store) EntrySize(key string, n int) int64 {
+	threshold := store.valueThreshold
+	if threshold == 0 {
+		threshold = store.DB.Opts().ValueThreshold
+	}
+	// Badger counts the key, the value or a 12-byte value pointer, two
+	// meta bytes and ten for the version it adds to the key.
+	size := int64(len(key)) + 2 + 10
+	if int64(n) < threshold {
+		return size + int64(n)
+	}
+	return size + 12
 }
 
 // Close releases every open Sequence and closes the underlying database.

@@ -19,6 +19,8 @@ import (
 type Tx struct {
 	txn   *badger.Txn
 	store *Store
+	count int64 // entries written, as Badger counts them
+	size  int64 // their bytes, as Badger estimates them
 }
 
 // ErrStop ends a Scan early without an error: a scan callback returns it
@@ -32,19 +34,32 @@ var ErrStop = errors.New("store: stop scan")
 // Commit fails with badger.ErrConflict when a key fn read was written by
 // another transaction that committed first. Update does not retry: run it
 // again if fn is safe to repeat. A transaction that grows past Badger's
-// size limit fails with badger.ErrTxnTooBig on the Put or Delete that
-// crossed it.
+// size limit fails with ErrTxnTooBig on the Put or Delete that crossed it;
+// a write that may grow with its input checks Tx.Fits first and splits
+// itself over several transactions.
 func (store *Store) Update(fn func(tx *Tx) error) error {
 	return store.DB.Update(func(txn *badger.Txn) error {
-		return fn(&Tx{txn: txn, store: store})
+		return fn(newTx(txn, store))
 	})
+}
+
+// txnMarker is what Badger counts against a new read-write transaction
+// before its first write: one entry and the bytes of the marker it commits
+// with ("!badger!txn" and ten bytes).
+const (
+	txnMarkerEntries = 1
+	txnMarkerBytes   = int64(len("!badger!txn") + 10)
+)
+
+func newTx(txn *badger.Txn, store *Store) *Tx {
+	return &Tx{txn: txn, store: store, count: txnMarkerEntries, size: txnMarkerBytes}
 }
 
 // View runs fn in a read-only transaction: every read in fn sees the same
 // snapshot of the store.
 func (store *Store) View(fn func(tx *Tx) error) error {
 	return store.DB.View(func(txn *badger.Txn) error {
-		return fn(&Tx{txn: txn, store: store})
+		return fn(newTx(txn, store))
 	})
 }
 
@@ -86,13 +101,13 @@ func (tx *Tx) Has(key string) (bool, error) {
 // value until it ends, so the caller must not change it afterwards.
 func (tx *Tx) Put(key string, value []byte) error {
 	tx.store.putOps.Add(1)
-	return tx.txn.Set([]byte(key), value)
+	return tx.counted(key, len(value), tx.txn.Set([]byte(key), value))
 }
 
 // PutWithTTL stores value at key with an expiry.
 func (tx *Tx) PutWithTTL(key string, value []byte, ttl time.Duration) error {
 	tx.store.putOps.Add(1)
-	return tx.txn.SetEntry(badger.NewEntry([]byte(key), value).WithTTL(ttl))
+	return tx.counted(key, len(value), tx.txn.SetEntry(badger.NewEntry([]byte(key), value).WithTTL(ttl)))
 }
 
 // PutJSON stores the JSON encoding of v at key.
@@ -107,7 +122,27 @@ func (tx *Tx) PutJSON(key string, v interface{}) error {
 // Delete removes key. Deleting a missing key is not an error.
 func (tx *Tx) Delete(key string) error {
 	tx.store.deleteOps.Add(1)
-	return tx.txn.Delete([]byte(key))
+	return tx.counted(key, 0, tx.txn.Delete([]byte(key)))
+}
+
+// counted adds a write Badger accepted to what the transaction holds.
+// Badger counts every write, a key written twice included.
+func (tx *Tx) counted(key string, n int, err error) error {
+	if err == nil {
+		tx.count++
+		tx.size += tx.store.EntrySize(key, n)
+	}
+	return err
+}
+
+// Fits reports whether entries more writes of bytes in all, the sum of
+// Store.EntrySize over them, still fit in this transaction under Badger's
+// limits on the entries and bytes of one transaction. A write that grows
+// with its input asks before each part and commits what it has when the
+// next part does not fit.
+func (tx *Tx) Fits(entries int, bytes int64) bool {
+	db := tx.store.DB
+	return tx.count+int64(entries) < db.MaxBatchCount() && tx.size+bytes < db.MaxBatchSize()
 }
 
 // ScanOptions selects the keys a Scan visits.

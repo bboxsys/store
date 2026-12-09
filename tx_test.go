@@ -391,3 +391,94 @@ func TestUpdateFitsLargestDocument(t *testing.T) {
 	}))
 	assert.Equal(t, 1700, n)
 }
+
+func TestEntrySize(t *testing.T) {
+	t.Parallel()
+	byDefault := testOpen(t)
+	low, err := NewStore(&Options{Location: t.TempDir(), Logger: quietLogger{}, ValueThreshold: 1024})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = low.Close() })
+
+	key := "acct:kg_vec:m1:d1:000001" // 24 bytes
+	assert.Equal(t, int64(24+12), byDefault.EntrySize(key, 0), "a delete is its key and Badger's overhead")
+	assert.Equal(t, int64(24+4096+12), byDefault.EntrySize(key, 4096), "under the threshold the value counts")
+	assert.Equal(t, int64(24+1023+12), low.EntrySize(key, 1023))
+	assert.Equal(t, int64(24+24), low.EntrySize(key, 1024), "at the threshold a value counts as a pointer")
+	assert.Equal(t, int64(24+24), low.EntrySize(key, 4096))
+	assert.True(t, errors.Is(ErrTxnTooBig, badger.ErrTxnTooBig))
+}
+
+// TestTxFits fills transactions until Fits says no, and checks that the
+// next write is exactly the one Badger refuses, for each limit and kind of
+// write.
+func TestTxFits(t *testing.T) {
+	t.Parallel()
+	byDefault := testOpen(t)
+	low, err := NewStore(&Options{Location: t.TempDir(), Logger: quietLogger{}, ValueThreshold: 1024})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = low.Close() })
+
+	cases := []struct {
+		name  string
+		store *Store
+		value []byte
+		write func(tx *Tx, key string, value []byte) error
+	}{
+		{"puts of 1000 bytes reach the byte limit", byDefault, bytes.Repeat([]byte("x"), 1000), (*Tx).Put},
+		{"puts of 4 KiB under a low threshold count as pointers", low, bytes.Repeat([]byte("x"), 4096), (*Tx).Put},
+		{"empty puts reach the entry limit", byDefault, nil, (*Tx).Put},
+		{"puts with a TTL", byDefault, bytes.Repeat([]byte("x"), 300), func(tx *Tx, key string, value []byte) error {
+			return tx.PutWithTTL(key, value, time.Hour)
+		}},
+		{"deletes", byDefault, nil, func(tx *Tx, key string, _ []byte) error {
+			return tx.Delete(key)
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			stored := 0
+			err := c.store.Update(func(tx *Tx) error {
+				assert.True(t, tx.Fits(0, 0))
+				for i := 0; ; i++ {
+					key := fmt.Sprintf("fits:%s:%07d", c.name[:4], i)
+					if !tx.Fits(1, c.store.EntrySize(key, len(c.value))) {
+						err := c.write(tx, key, c.value)
+						assert.ErrorIs(t, err, ErrTxnTooBig, "the write Fits refused is the one Badger refuses")
+						return nil
+					}
+					if err := c.write(tx, key, c.value); err != nil {
+						return fmt.Errorf("write %d, which Fits allowed: %w", i, err)
+					}
+					stored++
+				}
+			})
+			require.NoError(t, err)
+			assert.Greater(t, stored, 1000)
+		})
+	}
+
+	// Fits counts every write of the transaction, a key written twice
+	// included, and many entries at once as their sum.
+	require.NoError(t, byDefault.Update(func(tx *Tx) error {
+		value := bytes.Repeat([]byte("y"), 100_000)
+		size := byDefault.EntrySize("same", len(value))
+		n := 0
+		for tx.Fits(1, size) {
+			if err := tx.Put("same", value); err != nil {
+				return err
+			}
+			n++
+		}
+		assert.Equal(t, (byDefault.DB.MaxBatchSize()-txnMarkerBytes-1)/size, int64(n))
+		assert.ErrorIs(t, tx.Put("same", value), ErrTxnTooBig)
+		assert.False(t, tx.Fits(1, size))
+		return nil
+	}))
+	require.NoError(t, byDefault.Update(func(tx *Tx) error {
+		size := byDefault.EntrySize("k:0000", 100)
+		limit := byDefault.DB.MaxBatchSize()
+		assert.True(t, tx.Fits(int(limit/size)-1, (limit/size-1)*size))
+		assert.False(t, tx.Fits(int(limit/size)+1, (limit/size+1)*size))
+		return nil
+	}))
+}
