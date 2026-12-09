@@ -22,10 +22,11 @@ go get github.com/bboxsys/store
 | **Streaming** | Walk large result sets without loading them into memory |
 | **Bulk** | Store a slice, delete many keys, or delete by prefix |
 | **Transactions** | Several reads and writes in one Badger transaction, with raw byte values, range and reverse scans |
+| **Durability and size** | Each commit synced to disk on request; large values in a value log with garbage collection |
 | **Sequences** | Increasing numbers that survive a restart |
 | **Key segments** | Escaping for key segments that come from outside the program |
 | **Expiry** | Per-record time-to-live and a user metadata byte |
-| **Backup** | A consistent snapshot of the open store to any writer, checked when it is loaded into a new store |
+| **Backup** | A consistent snapshot of the open store to any writer, with its own key counts, checked when it is loaded into a new store |
 | **Metrics** | Size and operation metrics for the open database |
 
 ## Usage

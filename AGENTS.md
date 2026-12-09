@@ -44,13 +44,42 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
   stream alone loads without an error when cut between two lists and
   crashes `DB.Load` on a damaged length. The frame is a CONTRACT with every
   backup already written: a change needs a new version in `backupMagic`,
-  and `Load` must go on reading the old one. Keep `stream.NumGo = 1`: each
-  goroutine of a Badger stream reads through its own transaction, so more
-  than one tears the snapshot (`TestBackupUnderConcurrentWrites` catches
-  that on most runs). Keep `rememberUnreadKeys`: Badger skips a key it
-  cannot read and reports success. `Load` refuses a store that is not
+  and `Load` must go on reading the old one. The stream is read by the store's own code, not Badger's
+  Stream: `readStream` iterates over every version through ONE read
+  transaction, so the backup is one snapshot, and `streamKV.append` encodes
+  the protobuf by hand. What it writes must stay byte for byte what
+  Badger's `Stream.Backup` writes: for each key, its versions from the
+  newest down to the first one that is deleted, expired or discards
+  earlier versions, and after a discard a delete marker one version lower.
+  `TestBackupWritesWhatBadgersStreamWrites` holds that against Badger's own
+  stream. `BackupCounted`'s counts (live keys, durable keys) are taken in
+  `readStream` from the same snapshot; keep them there. A value Badger
+  cannot read fails the backup (`errUnreadValue`,
+  `TestBackupFailsOnAValueItCannotRead`), because Badger would hand it out
+  empty and report success. Memory: the read and the writer share a byte
+  budget (`backupInFlight`, 8 MiB); a list is ended once it reaches
+  `backupListBytes` and one key's versions are never split, so a key
+  larger than the budget is sent alone (`TestBackupMemoryIsBounded`,
+  `TestBackupMemoryIsBoundedWithLargeValues`). `Load` reads Badger's lists
+  one entry at a time (`listReader`), so the lists of up to 100 MiB that
+  v0.5.0 wrote still load (`TestLoadReadsABackupOfBadgersStream`). It hands
+  Badger the backup in parts of `loadGroupBytes` and starts the next part
+  only once the last one's writes are done (`TestLoadMemoryIsBounded`).
+  Every part moves Badger's next transaction timestamp past what it
+  loaded, so nothing written after a load is older than a loaded version
+  (`TestLoadInPartsKeepsTheStoreAhead`). `Load` refuses a store that is not
   empty because Badger keeps the newest version of a key, so loading over
   existing keys would not replace them.
+- `CollectMetrics` reads no key. `NumKeys` is the sum of
+  `TableInfo.KeyCount`, an estimate. The sizes come from a walk of the
+  directory in allocated bytes (`allocatedBytes`, one per OS), because
+  Badger's value log and memtable files are sparse. Do not go back to
+  `DB.Size()`.
+- `Tx` counts its writes as Badger does (`newTx` starts at Badger's one
+  entry and 21 bytes for the commit marker; `counted` adds `EntrySize` for
+  each accepted write), so `Tx.Fits` is exact. A new write method on `Tx`
+  goes through `counted`. `TestTxFits` checks that the write Fits refuses
+  is the one Badger refuses.
 - Logging goes through the 4-method `store.Logger` interface
   (Debug/Info/Warn/Error, string arg). Nil Logger gets a zerolog console
   logger tagged with Options.Application/Component; `NewZerologLogger`
