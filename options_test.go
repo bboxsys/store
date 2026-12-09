@@ -208,6 +208,53 @@ func TestOptionsKeepBadgerDefaults(t *testing.T) {
 	assert.Equal(t, int64(16<<20), opts.BlockCacheSize)
 }
 
+// TestOptionsReachBadger opens a store with each of the memory and
+// value-log options set and reads them back from the options Badger runs
+// with; unset, Badger keeps its defaults.
+func TestOptionsReachBadger(t *testing.T) {
+	t.Parallel()
+	def := badger.DefaultOptions("")
+
+	store, err := NewStore(&Options{Location: t.TempDir(), Logger: quietLogger{}})
+	require.NoError(t, err)
+	got := store.DB.Opts()
+	assert.Equal(t, def.ValueLogFileSize, got.ValueLogFileSize)
+	assert.Equal(t, def.MemTableSize, got.MemTableSize)
+	assert.Equal(t, def.NumMemtables, got.NumMemtables)
+	require.NoError(t, store.Close())
+
+	dir := t.TempDir()
+	options := &Options{
+		Location:         dir,
+		Logger:           quietLogger{},
+		ValueThreshold:   1024,
+		ValueLogFileSize: 64 << 20,
+		MemTableSize:     16 << 20,
+		NumMemtables:     2,
+	}
+	store, err = NewStore(options)
+	require.NoError(t, err)
+	got = store.DB.Opts()
+	assert.Equal(t, int64(64<<20), got.ValueLogFileSize)
+	assert.Equal(t, int64(16<<20), got.MemTableSize)
+	assert.Equal(t, 2, got.NumMemtables)
+	assert.Equal(t, int64(1024), got.ValueThreshold)
+	// Badger sizes a transaction from the memory table; Tx.Fits follows it.
+	assert.Equal(t, int64(15*(16<<20)/100), store.DB.MaxBatchSize())
+	require.NoError(t, store.PutOneRaw("k", "v"))
+	require.NoError(t, store.Close())
+
+	store, err = NewStore(options)
+	require.NoError(t, err, "a store reopens under the same options")
+	v, err := store.GetOneRaw("k")
+	require.NoError(t, err)
+	assert.Equal(t, "v", v)
+	require.NoError(t, store.Close())
+
+	_, err = NewStore(&Options{Location: t.TempDir(), Logger: quietLogger{}, ValueLogFileSize: 1 << 10})
+	assert.Error(t, err, "Badger refuses a value-log file under 1 MiB")
+}
+
 // countingLogger counts the warnings and errors the store logs.
 type countingLogger struct {
 	warnings atomic.Int64

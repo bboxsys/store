@@ -69,15 +69,32 @@ type Store struct {
 // The threshold applies when a value is written: a store opened with
 // another threshold keeps the values already written where they are.
 // Badger refuses a threshold above 1 MiB.
+//
+// ValueLogFileSize is the size in bytes at which Badger starts a new
+// value-log file. Zero keeps Badger's default of 1 GiB. The value-log
+// collection (StartGC) rewrites only files Badger no longer writes, so a
+// store whose value log is smaller than one file never gives space back;
+// a smaller file lets it. Badger refuses a size under 1 MiB or from 2 GiB.
+//
+// MemTableSize is the size in bytes of one memory table and NumMemtables
+// how many Badger keeps before writes wait for a flush. Zero keeps
+// Badger's defaults of 64 MiB and 5. Together they bound the memory the
+// open store holds for writes not yet in the tables (MemTableSize times
+// NumMemtables at most). A smaller memory table also makes smaller
+// transactions: Badger limits a transaction to 15 percent of it (Tx.Fits
+// follows), and refuses a ValueThreshold above that limit.
 type Options struct {
-	Location       string `json:"location"`
-	Application    string `json:"application"`
-	Component      string `json:"component"`
-	IndexCacheSize int64  `json:"index_cache_size"`
-	BlockCacheSize int64  `json:"block_cache_size"`
-	SyncWrites     bool   `json:"sync_writes"`
-	ValueThreshold int64  `json:"value_threshold"`
-	Logger         Logger `json:"-"`
+	Location         string `json:"location"`
+	Application      string `json:"application"`
+	Component        string `json:"component"`
+	IndexCacheSize   int64  `json:"index_cache_size"`
+	BlockCacheSize   int64  `json:"block_cache_size"`
+	SyncWrites       bool   `json:"sync_writes"`
+	ValueThreshold   int64  `json:"value_threshold"`
+	ValueLogFileSize int64  `json:"value_log_file_size"`
+	MemTableSize     int64  `json:"mem_table_size"`
+	NumMemtables     int    `json:"num_memtables"`
+	Logger           Logger `json:"-"`
 }
 
 // BadgerLogger adapts a Logger to badger's Logger interface.
@@ -163,6 +180,15 @@ func badgerOptions(options *Options, logger Logger) badger.Options {
 	opts.SyncWrites = options.SyncWrites
 	if options.ValueThreshold > 0 {
 		opts.ValueThreshold = options.ValueThreshold
+	}
+	if options.ValueLogFileSize > 0 {
+		opts.ValueLogFileSize = options.ValueLogFileSize
+	}
+	if options.MemTableSize > 0 {
+		opts.MemTableSize = options.MemTableSize
+	}
+	if options.NumMemtables > 0 {
+		opts.NumMemtables = options.NumMemtables
 	}
 	return opts
 }
