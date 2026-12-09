@@ -561,3 +561,35 @@ func TestLoadMemoryIsBounded(t *testing.T) {
 	}))
 	assert.Equal(t, randomBytes(int64(n-1), size), v)
 }
+
+// TestBackupMemoryIsBoundedWithLargeValues backs up a store of values
+// larger than a list to a writer that stalls: each list holds one value,
+// and the read keeps bytes, not lists, ahead of the writer, so it holds
+// about two values and not eight.
+func TestBackupMemoryIsBoundedWithLargeValues(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a store of 144 MiB")
+	}
+	const n, size = 12, 12 << 20
+	options := &Options{Location: t.TempDir(), Logger: quietLogger{}, BlockCacheSize: 1 << 20}
+	store, err := NewStore(options)
+	require.NoError(t, err)
+	for i := 0; i < n; i++ {
+		require.NoError(t, store.Update(func(tx *Tx) error {
+			return tx.Put(fmt.Sprintf("big:%02d", i), randomBytes(int64(i), size))
+		}))
+	}
+	require.NoError(t, store.Close())
+	store, err = NewStore(options)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	base := liveHeap()
+	var w stallingWriter
+	counts, err := store.BackupCounted(&w)
+	require.NoError(t, err)
+	require.Equal(t, int64(n), counts.Keys)
+	grew := w.stalled - base
+	t.Logf("live heap while the writer stalled: %d MiB above the store's own", grew>>20)
+	assert.Less(t, grew, int64(boundedBytes), "what the backup holds ahead of its writer")
+}

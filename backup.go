@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
@@ -47,9 +48,12 @@ const (
 	// a backup to Badger. One key's versions are never split, so a list can
 	// be longer.
 	backupListBytes = 1 << 20
-	// backupLists is how many lists BackupCounted keeps between its read
-	// and its writer: about 8 MiB.
-	backupLists = 8
+	// backupLists is how many list buffers BackupCounted reuses between
+	// its read and its writer, and backupInFlight how many bytes of lists
+	// it lets the read get ahead of the writer: more only for one list
+	// alone, which a key whose versions are larger needs.
+	backupLists    = 8
+	backupInFlight = 8 << 20
 
 	// loadGroupBytes is how much of a backup Load hands Badger before it
 	// waits for those writes to be done, by the weight of the entries;
@@ -108,13 +112,16 @@ func (store *Store) Backup(w io.Writer) error {
 // The backup is not compressed and w is written in blocks of about 1 MiB;
 // wrap w to compress or encrypt. BackupCounted reads on a goroutine of its
 // own while it writes, with at most about 8 MiB read and not yet written,
-// whatever the size of the store: a slow w holds the read back. Overwritten values that Badger has not
-// compacted away yet are written too, so a backup can be larger than the
-// live data. When BackupCounted returns an error, what w received is not a
-// backup and Load refuses it, and the counts are zero. It holds its read
-// transaction until it returns, so a slow w delays the reclaiming of
-// overwritten data for that long and nothing else. On a closed store it
-// returns badger.ErrDBClosed.
+// whatever the size of the store: a slow w holds the read back. One key's
+// versions are never split, so a key larger than that is held alone, and
+// while w takes it the read holds the next: the bound is the larger of
+// about 8 MiB and twice the largest key's versions. Overwritten values that
+// Badger has not compacted away yet are written too, so a backup can be
+// larger than the live data. When BackupCounted returns an error, what w
+// received is not a backup and Load refuses it, and the counts are zero. It
+// holds its read transaction until it returns, so a slow w delays the
+// reclaiming of overwritten data for that long and nothing else. On a
+// closed store it returns badger.ErrDBClosed.
 //
 // The format is the store's own, around Badger's backup stream: Load reads
 // it, the badger command-line tool does not.
@@ -148,8 +155,8 @@ var errBackupStopped = errors.New("store: backup: stopped")
 
 // writeStream writes Badger's backup stream of the store to bw: the read
 // on a goroutine of its own, through one read transaction, and the writes
-// to bw on this one, with at most backupLists lists between the two. A
-// slow bw holds the read back.
+// to bw on this one, with at most backupInFlight bytes of lists between
+// the two, or one list alone. A slow bw holds the read back.
 func (store *Store) writeStream(bw *backupWriter) (BackupCounts, error) {
 	free := make(chan []byte, backupLists)
 	for range backupLists {
@@ -157,12 +164,13 @@ func (store *Store) writeStream(bw *backupWriter) (BackupCounts, error) {
 	}
 	full := make(chan []byte, backupLists)
 	stop := make(chan struct{})
+	budget := newByteBudget(backupInFlight)
 
 	var counts BackupCounts
 	var readErr error
 	go func() {
 		defer close(full)
-		counts, readErr = store.readStream(free, full, stop)
+		counts, readErr = store.readStream(free, full, stop, budget)
 	}()
 
 	var writeErr error
@@ -173,6 +181,7 @@ func (store *Store) writeStream(bw *backupWriter) (BackupCounts, error) {
 				close(stop)
 			}
 		}
+		budget.release(int64(len(list)))
 		if cap(list) > 2*backupListBytes {
 			list = nil // one key's long list: do not keep its memory
 		}
@@ -187,17 +196,61 @@ func (store *Store) writeStream(bw *backupWriter) (BackupCounts, error) {
 	return counts, nil
 }
 
+// byteBudget is how many bytes the read of a backup may still send ahead
+// of its writer. One goroutine takes from it, another gives back.
+type byteBudget struct {
+	mu    sync.Mutex
+	left  int64
+	limit int64
+	wake  chan struct{} // a release since the last wait
+}
+
+func newByteBudget(limit int64) *byteBudget {
+	return &byteBudget{left: limit, limit: limit, wake: make(chan struct{}, 1)}
+}
+
+// take waits until n bytes are left, or until nothing is taken, so that a
+// list larger than the budget goes alone. It returns errBackupStopped when
+// stop is closed first.
+func (b *byteBudget) take(n int64, stop <-chan struct{}) error {
+	for {
+		b.mu.Lock()
+		if b.left >= n || b.left == b.limit {
+			b.left -= n
+			b.mu.Unlock()
+			return nil
+		}
+		b.mu.Unlock()
+		select {
+		case <-b.wake:
+		case <-stop:
+			return errBackupStopped
+		}
+	}
+}
+
+func (b *byteBudget) release(n int64) {
+	b.mu.Lock()
+	b.left += n
+	b.mu.Unlock()
+	select {
+	case b.wake <- struct{}{}:
+	default:
+	}
+}
+
 // readStream reads the store through one read transaction and sends it to
 // full as lists of Badger's backup stream, each in a buffer taken from
-// free, ended once it holds backupListBytes. It counts the live and
-// durable keys of its snapshot. It stops when stop is closed.
+// free, ended once it holds backupListBytes, and each sent once budget has
+// room for it. It counts the live and durable keys of its snapshot. It
+// stops when stop is closed.
 //
 // What it writes for a key is what Badger's Stream.Backup writes: the
 // key's versions from the newest down to the first one that is deleted or
 // expired, or that discards the versions below it, which is followed by a
 // delete marker one version lower. A value Badger cannot read fails the
 // backup, where Badger's own stream would write it empty.
-func (store *Store) readStream(free <-chan []byte, full chan<- []byte, stop <-chan struct{}) (BackupCounts, error) {
+func (store *Store) readStream(free <-chan []byte, full chan<- []byte, stop <-chan struct{}, budget *byteBudget) (BackupCounts, error) {
 	var counts BackupCounts
 	err := store.DB.View(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
@@ -218,6 +271,9 @@ func (store *Store) readStream(free <-chan []byte, full chan<- []byte, stop <-ch
 		}
 		send := func() error {
 			binary.LittleEndian.PutUint64(list, uint64(len(list)-8))
+			if err := budget.take(int64(len(list)), stop); err != nil {
+				return err
+			}
 			select {
 			case full <- list:
 				list = nil
