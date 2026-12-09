@@ -45,20 +45,22 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
   crashes `DB.Load` on a damaged length. The frame is a CONTRACT with every
   backup already written: a change needs a new version in `backupMagic`,
   and `Load` must go on reading the old one. The stream is read by the store's own code, not Badger's
-  Stream: `readStream` iterates over every version through ONE read
-  transaction, so the backup is one snapshot, and `streamKV.append` encodes
-  the protobuf by hand. What it writes must stay byte for byte what
-  Badger's `Stream.Backup` writes: for each key, its versions from the
-  newest down to the first one that is deleted, expired or discards
-  earlier versions, and after a discard a delete marker one version lower.
-  `TestBackupWritesWhatBadgersStreamWrites` holds that against Badger's own
-  stream. `BackupCounted`'s counts (live keys, durable keys) are taken in
+  Stream: `readStream` iterates over the newest version of each key
+  through ONE read transaction, so the backup is one snapshot, and
+  `streamKV.append` encodes the protobuf by hand. A backup holds the
+  newest version of each live key and nothing else: no older version, and
+  nothing of a key whose newest version is deleted or expired, so no value
+  a key held before its newest write is in it
+  (`TestFullBackupHoldsTheNewestVersionOnly`). Each entry stays byte for
+  byte what Badger's `Stream.Backup` writes for that version;
+  `TestBackupWritesTheNewestOfBadgersStream` holds that against Badger's
+  own stream kept to its newest live versions. `BackupCounted`'s counts (live keys, durable keys) are taken in
   `readStream` from the same snapshot; keep them there. A value Badger
   cannot read fails the backup (`errUnreadValue`,
   `TestBackupFailsOnAValueItCannotRead`), because Badger would hand it out
   empty and report success. Memory: the read and the writer share a byte
   budget (`backupInFlight`, 8 MiB); a list is ended once it reaches
-  `backupListBytes` and one key's versions are never split, so a key
+  `backupListBytes` and a value is never split, so a key
   larger than the budget is sent alone (`TestBackupMemoryIsBounded`,
   `TestBackupMemoryIsBoundedWithLargeValues`). `Load` reads Badger's lists
   one entry at a time (`listReader`), so the lists of up to 100 MiB that
@@ -70,8 +72,15 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
   (`TestLoadInPartsKeepsTheStoreAhead`). `Load` refuses a store that is not
   empty because Badger keeps the newest version of a key, so loading over
   existing keys would not replace them.
-- `CollectMetrics` reads no key. `NumKeys` is the sum of
-  `TableInfo.KeyCount`, an estimate. The sizes come from a walk of the
+- `CollectMetrics` reads no key. `NumKeys` is an estimate: the sum of
+  `TableInfo.KeyCount` plus the entries the store's own writes left in
+  Badger's memory tables (`memWrites` in `memkeys.go`: marks of entries by
+  commit version, each key a transaction writes counted once, dropped
+  once a table's `MaxVersion` reaches them or above `DB.MaxVersion`). A new
+  write path goes through `update`, `updateOne`, `commit` or `noteBatch`.
+  Writes made through `DB` directly, and Load's writes, count once Badger
+  writes them to a table. `TestCollectMetricsEstimatesKeys` compares the
+  estimate with a counted store before and after a reopen. The sizes come from a walk of the
   directory in allocated bytes (`allocatedBytes`, one per OS), because
   Badger's value log and memtable files are sparse. Do not go back to
   `DB.Size()`.
@@ -93,7 +102,8 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
 go vet ./... && go test -race ./...   # CI runs exactly this
 go test -short ./...                  # skips the TTL expiry test
 ```
-Tests use t.TempDir() and run in parallel.
+Tests use t.TempDir() and run in parallel. CI runs Go 1.27.x (setup-go
+with check-latest); go.mod's go line stays 1.24.0.
 
 ## Release
 

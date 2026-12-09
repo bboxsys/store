@@ -51,6 +51,9 @@ defer s.Close()
 | `BlockCacheSize` | BadgerDB block cache size in bytes (optional) |
 | `SyncWrites` | Each commit returns once it is synced to disk (Badger's `SyncWrites`). Off, a commit returns once it is in the memory table and its log: a process that dies loses nothing, a machine that stops can lose the last seconds of commits. On, each commit costs two `msync`, a millisecond or more |
 | `ValueThreshold` | Values of at least this many bytes go to Badger's value log instead of the tables; 0 keeps Badger's 1 MiB. A low threshold (1024, for example) keeps keys-only reads off the large values. The value log then needs `StartGC`. It applies as values are written: a store opened with another threshold keeps the values it has where they are |
+| `ValueLogFileSize` | Size in bytes at which Badger starts a new value-log file; 0 keeps Badger's 1 GiB. GC rewrites only files Badger no longer writes, so a value log smaller than one file never gives space back: a store with a `ValueThreshold` and a value log of a few hundred MiB wants a smaller file (64 MiB, for example). Badger refuses less than 1 MiB, and 2 GiB or more |
+| `MemTableSize` | Size in bytes of one memory table; 0 keeps Badger's 64 MiB. A transaction is limited to 15 percent of it (`Tx.Fits` follows), and Badger refuses a `ValueThreshold` above that limit |
+| `NumMemtables` | Memory tables Badger keeps before writes wait for a flush; 0 keeps Badger's 5. The writes not yet in the tables take at most `MemTableSize` x `NumMemtables` of memory |
 
 ---
 
@@ -526,7 +529,9 @@ err = fresh.Load(in)
   `BackupCounted(w)` with the counts dropped.
 - **Everything.** The backup is of the database, not of the prefixes read
   as JSON: raw and binary values, sequence leases, TTLs and user meta bytes
-  are in it. Deleted and expired keys stay deleted.
+  are in it. It holds the newest version of each live key and nothing else: no
+  value a key held before its newest write, and nothing of a deleted or
+  expired key, even while Badger still keeps those versions on disk.
 - **Checked.** The backup has a header, a checksum on every block of about
   1 MiB and an end marker. `Load` returns an error that wraps
   `store.ErrInvalidBackup` for input that is not a backup, is cut short
@@ -549,11 +554,10 @@ err = fresh.Load(in)
 - **TTLs** are absolute times: a key that expired between the backup and
   the restore is gone in the restored store.
 - **Size.** The backup is not compressed; wrap the writer to compress or
-  encrypt. Overwritten values that Badger has not compacted away yet are
-  written too, so a backup can be larger than the live data.
+  encrypt. Only the newest version of each
+  live key is written, so a backup is about the size of the live data.
 - **Memory.** `Backup` holds about 8 MiB read and not yet written, whatever
-  the size of the store; a slow writer holds the read back. One key's
-  versions are never split, so a key larger than that is held alone, and
+  the size of the store; a slow writer holds the read back. A value is never split, so a key larger than that is held alone, and
   while the writer takes it the read holds the next. `Load` holds about
   32 MiB of writes in flight on top of the store's memory tables, and
   while Badger holds writes back it waits instead of reading ahead. A
@@ -561,8 +565,7 @@ err = fresh.Load(in)
   of them inside Badger's `DB.Load`. Reading the whole store fills
   Badger's block cache (`BlockCacheSize`, 256 MiB by default) like any
   other full scan.
-- **Format.** The store's own frame around Badger's backup stream, as
-  Badger's `Stream.Backup` writes it; backups of every earlier version
+- **Format.** The store's own frame around Badger's backup stream, each entry as Badger's `Stream.Backup` writes that version; backups of every earlier version
   load. `Load`
   reads it; the `badger` command-line tool does not.
 
@@ -580,8 +583,9 @@ overwritten or deleted value leaves its bytes there until the file is
 rewritten. `s.StartGC(ctx, interval)` runs Badger's value-log GC on a
 goroutine every interval until ctx ends or the store is closed. A file is
 rewritten once compaction has found at least half of it overwritten or
-deleted, and never while it is the file being written to, so the value log
-can stay up to about twice its live data between collections. Compaction
+deleted, and never while it is the file being written to, so a value log that
+fits in one file (`ValueLogFileSize`, 1 GiB by default) is never
+rewritten, and the value log can stay up to about twice its live data between collections. Compaction
 finds old versions only after the newer ones leave the memory table. A
 rewrite of the same keys in place can therefore wait for later writes
 before its space comes back. Writing new keys and deleting the old is
@@ -598,7 +602,7 @@ files; it reads no key.
 ```go
 m := s.CollectMetrics()
 // m.SizeLsm, m.SizeVLog, m.SizeTotal: bytes on disk (allocated blocks; apparent size on Windows)
-// m.NumKeys: an estimate from the tables' index
+// m.NumKeys: an estimate from the tables' index and the store's writes still in memory tables
 // m.PutOps, m.GetOps, m.DeleteOps: operations since open
 ```
 
@@ -607,12 +611,17 @@ m := s.CollectMetrics()
   memory tables' logs, both sparse, so their apparent sizes say nothing of
   the disk. `SizeTotal` covers every file of the directory and the
   directory itself.
-- **NumKeys** is the sum of the key counts in the tables' index. Every
-  version of a key and every delete marker counts until a compaction drops
-  it, and keys still in the memory tables count only once those are
-  written to a table. It was 7.6 percent above the exact count on a
-  100,000-chunk store and 24 percent above on a store of 4,758 keys in one
-  level-0 table.
+- **NumKeys** is the sum of the key counts in the tables' index plus the
+  entries this Store has written that Badger still holds in its memory
+  tables, each key a transaction writes counted once. Every version of a
+  key and every delete marker counts until a compaction drops it. Writes
+  made through `DB` directly, and those of `Load`, count once Badger
+  writes them to a table. A drop that empties the memory tables and is
+  followed by a write before the next collection keeps counting the
+  dropped keys until the next flush or a reopen. On a 100,000-chunk store
+  loaded from a backup at a 1 KiB threshold it equalled the exact count
+  (950,639); v0.6.0 gave 6.5 percent above on the same store, from the
+  older versions its backup carried.
 
 ---
 
