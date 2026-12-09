@@ -141,7 +141,7 @@ func (store *Store) BackupCounted(w io.Writer) (BackupCounts, error) {
 }
 
 // errUnreadValue is a value Badger could not read.
-var errUnreadValue = errors.New("store: the value log does not hold the value")
+var errUnreadValue = errors.New("the value log does not hold it")
 
 // errBackupStopped ends the read of a backup whose writer failed.
 var errBackupStopped = errors.New("store: backup: stopped")
