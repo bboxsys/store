@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -721,21 +722,25 @@ func TestBackupFailsOnAKeyBadgerSkips(t *testing.T) {
 
 	stream := store.DB.NewStream()
 	stream.NumGo = 1
-	unread := rememberUnreadKeys(stream)
+	read := rememberUnreadKeys(stream)
 	var out bytes.Buffer
 	_, err := stream.Backup(&out, math.MaxUint64)
 	require.NoError(t, err, "Badger reports success")
 	assert.Zero(t, out.Len(), "with no key in the backup")
-	assert.Error(t, unread())
+	counts, err := read()
+	assert.Error(t, err)
+	assert.Zero(t, counts.Keys, "a key not read is not counted")
 
 	// A stream that reads every key has nothing to report.
 	stream = store.DB.NewStream()
 	stream.NumGo = 1
-	unread = rememberUnreadKeys(stream)
+	read = rememberUnreadKeys(stream)
 	_, err = stream.Backup(&out, 0)
 	require.NoError(t, err)
 	assert.NotZero(t, out.Len())
-	assert.NoError(t, unread())
+	counts, err = read()
+	assert.NoError(t, err)
+	assert.NotZero(t, counts.Keys)
 }
 
 func TestBackupFrameRoundTrip(t *testing.T) {
@@ -816,4 +821,197 @@ func TestBackupFrameCatchesEveryCutAndEveryFlippedBit(t *testing.T) {
 			require.True(t, bytes.HasPrefix(payload, got), "bit %d of byte %d", bit, i)
 		}
 	}
+}
+
+// liveKeys counts the keys a reader of store sees, and those of them with
+// no expiry, as a backup's check counts them in a loaded store.
+func liveKeys(t testing.TB, store *Store) (keys, durable int64) {
+	t.Helper()
+	require.NoError(t, store.DB.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		it := txn.NewIterator(opts)
+		defer it.Close()
+		for it.Rewind(); it.Valid(); it.Next() {
+			keys++
+			if it.Item().ExpiresAt() == 0 {
+				durable++
+			}
+		}
+		return nil
+	}))
+	return keys, durable
+}
+
+// gatedWriter runs a function on its first two writes: the first is the
+// frame's header, written before the snapshot is taken, the second the
+// first block, written after.
+type gatedWriter struct {
+	bytes.Buffer
+	writes int
+	before func()
+	after  func()
+}
+
+func (w *gatedWriter) Write(p []byte) (int, error) {
+	w.writes++
+	switch w.writes {
+	case 1:
+		w.before()
+	case 2:
+		w.after()
+	}
+	return w.Buffer.Write(p)
+}
+
+// TestBackupCountedMatchesTheLoadedStore adds keys and removes others
+// while a backup runs, on both sides of its snapshot and all along it, and
+// checks that the counts are those of the store loaded from the backup and
+// not those of the source before or after.
+func TestBackupCountedMatchesTheLoadedStore(t *testing.T) {
+	t.Parallel()
+	source := testOpen(t)
+	require.NoError(t, source.Update(func(tx *Tx) error {
+		for i := 0; i < 3000; i++ {
+			if err := tx.Put(fmt.Sprintf("durable:%05d", i), randomBytes(int64(i), 64)); err != nil {
+				return err
+			}
+		}
+		for i := 0; i < 200; i++ {
+			if err := tx.PutWithTTL(fmt.Sprintf("ttl:%05d", i), []byte("t"), time.Hour); err != nil {
+				return err
+			}
+		}
+		for i := 0; i < 100; i++ {
+			if err := tx.Put(fmt.Sprintf("gone:%05d", i), []byte("g")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, source.Update(func(tx *Tx) error {
+		for i := 0; i < 100; i++ {
+			if err := tx.Delete(fmt.Sprintf("gone:%05d", i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	// Keys already expired: Badger still holds them, a reader does not.
+	require.NoError(t, source.DB.Update(func(txn *badger.Txn) error {
+		for i := 0; i < 50; i++ {
+			e := badger.NewEntry([]byte(fmt.Sprintf("expired:%05d", i)), []byte("e"))
+			e.ExpiresAt = uint64(time.Now().Add(-time.Hour).Unix())
+			if err := txn.SetEntry(e); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	keys, durable := liveKeys(t, source)
+	require.Equal(t, int64(3200), keys)
+	require.Equal(t, int64(3000), durable)
+
+	added, removed := 0, 0
+	// churn runs inside the backup's writes, off the test's goroutine.
+	churn := func(adds, removes int) {
+		assert.NoError(t, source.Update(func(tx *Tx) error {
+			for i := 0; i < adds; i++ {
+				if err := tx.Put(fmt.Sprintf("added:%05d", added), []byte("a")); err != nil {
+					return err
+				}
+				added++
+			}
+			for i := 0; i < removes; i++ {
+				if err := tx.Delete(fmt.Sprintf("durable:%05d", removed)); err != nil {
+					return err
+				}
+				removed++
+			}
+			return nil
+		}))
+	}
+
+	// A writer that runs all along the backup, in both directions.
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			key := fmt.Sprintf("along:%05d", i%500)
+			err := source.Update(func(tx *Tx) error {
+				if i%3 == 2 {
+					return tx.Delete(key)
+				}
+				return tx.Put(key, []byte("l"))
+			})
+			if !assert.NoError(t, err) {
+				return
+			}
+		}
+	}()
+
+	var w gatedWriter
+	w.before = func() { churn(40, 10) }
+	w.after = func() { churn(70, 300) }
+	counts, err := source.BackupCounted(&w)
+	close(stop)
+	<-done
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, w.writes, 2, "the backup wrote its header and a block")
+
+	restored, _ := restore(t, w.Bytes())
+	keys, durable = liveKeys(t, restored)
+	assert.Equal(t, keys, counts.Keys, "live keys")
+	assert.Equal(t, durable, counts.Durable, "keys with no expiry")
+	assert.Equal(t, int64(200), counts.Keys-counts.Durable, "the keys with a TTL")
+
+	// The writes before the snapshot are in it and those after are not.
+	assert.Equal(t, int64(3000+40-10), counts.Durable-countPrefix(t, restored, "along:"))
+	_, now := liveKeys(t, source)
+	assert.NotEqual(t, now, counts.Durable, "the source moved on after the snapshot")
+
+	// Bytes is the frame's own count of stream bytes, in its end marker.
+	raw := w.Bytes()
+	assert.Equal(t, int64(binary.BigEndian.Uint64(raw[len(raw)-12:len(raw)-4])), counts.Bytes)
+
+	// Backup writes the same backup, without the counts.
+	var plain bytes.Buffer
+	require.NoError(t, restored.Backup(&plain))
+	again, err := restored.BackupCounted(io.Discard)
+	require.NoError(t, err)
+	assert.Equal(t, counts.Keys, again.Keys)
+	assert.Equal(t, counts.Durable, again.Durable)
+	assert.Equal(t, int64(binary.BigEndian.Uint64(plain.Bytes()[plain.Len()-12:plain.Len()-4])), again.Bytes)
+}
+
+func countPrefix(t testing.TB, store *Store, prefix string) int64 {
+	t.Helper()
+	var n int64
+	require.NoError(t, store.View(func(tx *Tx) error {
+		return tx.Scan(ScanOptions{Prefix: prefix, KeysOnly: true}, func(string, []byte) error {
+			n++
+			return nil
+		})
+	}))
+	return n
+}
+
+func TestBackupCountsAreZeroOnAFailure(t *testing.T) {
+	t.Parallel()
+	store := testOpen(t)
+	putUsers(t, store)
+	counts, err := store.BackupCounted(&failingWriter{room: 10, err: errors.New("full")})
+	require.Error(t, err)
+	assert.Zero(t, counts)
+
+	require.NoError(t, store.Close())
+	counts, err = store.BackupCounted(io.Discard)
+	assert.ErrorIs(t, err, badger.ErrDBClosed)
+	assert.Zero(t, counts)
 }

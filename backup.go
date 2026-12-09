@@ -55,35 +55,59 @@ var ErrNotEmpty = errors.New("store: load needs an empty store")
 // is damaged.
 var ErrInvalidBackup = errors.New("store: invalid backup")
 
+// BackupCounts is what one backup holds, counted from its own snapshot as
+// it is written.
+type BackupCounts struct {
+	// Keys is the number of live keys: those whose newest version in the
+	// snapshot is neither deleted nor expired.
+	Keys int64 `json:"keys"`
+	// Durable is the number of live keys with no expiry. A store loaded
+	// from the backup holds exactly this many keys without an expiry; the
+	// others may expire before they are read.
+	Durable int64 `json:"durable"`
+	// Bytes is the number of bytes of Badger's backup stream inside the
+	// frame.
+	Bytes int64 `json:"bytes"`
+}
+
 // Backup writes every key in the store to w, for Load to read into a new
-// store. It may run on an open store while other goroutines read and
-// write.
+// store. It is BackupCounted with the counts dropped.
+func (store *Store) Backup(w io.Writer) error {
+	_, err := store.BackupCounted(w)
+	return err
+}
+
+// BackupCounted writes every key in the store to w, for Load to read into a
+// new store, and returns what it wrote. It may run on an open store while
+// other goroutines read and write.
 //
-// The backup is one snapshot, taken as Backup starts: it reads through a
-// single read transaction, so a transaction that commits while Backup runs
-// is in the backup whole or not at all. The snapshot is of the whole
-// database, not of the prefixes read as JSON: raw and binary values,
-// sequence leases, TTLs and user meta bytes are all in it. A key deleted or
-// expired before the snapshot is not restored.
+// The backup is one snapshot, taken as it starts: it reads through a
+// single read transaction, so a transaction that commits meanwhile is in
+// the backup whole or not at all, and the counts are of that snapshot, not
+// of the store before or after. The snapshot is of the whole database, not
+// of the prefixes read as JSON: raw and binary values, sequence leases,
+// TTLs and user meta bytes are all in it. A key deleted or expired before
+// the snapshot is not restored.
 //
 // The backup is not compressed and w is written in blocks of about 1 MiB;
 // wrap w to compress or encrypt. Overwritten values that Badger has not
 // compacted away yet are written too, so a backup can be larger than the
-// live data. When Backup returns an error, what w received is not a backup
-// and Load refuses it. Backup holds its read transaction until it returns,
-// so a slow w delays the reclaiming of overwritten data for that long and
-// nothing else. On a closed store it returns badger.ErrDBClosed.
+// live data. When BackupCounted returns an error, what w received is not a
+// backup and Load refuses it, and the counts are zero. It holds its read
+// transaction until it returns, so a slow w delays the reclaiming of
+// overwritten data for that long and nothing else. On a closed store it
+// returns badger.ErrDBClosed.
 //
 // The format is the store's own, around Badger's backup stream: Load reads
 // it, the badger command-line tool does not.
-func (store *Store) Backup(w io.Writer) error {
+func (store *Store) BackupCounted(w io.Writer) (BackupCounts, error) {
 	if store.DB.IsClosed() {
-		return badger.ErrDBClosed
+		return BackupCounts{}, badger.ErrDBClosed
 	}
 	started := time.Now()
 	bw := newBackupWriter(w)
 	if err := bw.begin(); err != nil {
-		return fmt.Errorf("store: backup: %w", err)
+		return BackupCounts{}, fmt.Errorf("store: backup: %w", err)
 	}
 
 	stream := store.DB.NewStream()
@@ -92,24 +116,26 @@ func (store *Store) Backup(w io.Writer) error {
 	// begun at its own moment, so more than one of them would stitch the
 	// backup together from several snapshots.
 	stream.NumGo = 1
-	unread := rememberUnreadKeys(stream)
+	read := rememberUnreadKeys(stream)
 	if _, err := stream.Backup(bw, 0); err != nil {
 		// A stream whose writer fails stops its readers, and may report
 		// their "context canceled" in place of the writer's error.
 		if bw.err != nil {
 			err = bw.err
 		}
-		return fmt.Errorf("store: backup: %w", err)
+		return BackupCounts{}, fmt.Errorf("store: backup: %w", err)
 	}
-	if err := unread(); err != nil {
-		return fmt.Errorf("store: backup: a value could not be read: %w", err)
+	counts, err := read()
+	if err != nil {
+		return BackupCounts{}, fmt.Errorf("store: backup: a value could not be read: %w", err)
 	}
 	if err := bw.end(); err != nil {
-		return fmt.Errorf("store: backup: %w", err)
+		return BackupCounts{}, fmt.Errorf("store: backup: %w", err)
 	}
-	store.Logger.Info(fmt.Sprintf("store: backup of %d bytes written in %s",
-		bw.written, time.Since(started).Round(time.Millisecond)))
-	return nil
+	counts.Bytes = int64(bw.total)
+	store.Logger.Info(fmt.Sprintf("store: backup of %d keys in %d bytes written in %s",
+		counts.Keys, bw.written, time.Since(started).Round(time.Millisecond)))
+	return counts, nil
 }
 
 // Load reads a backup written by Backup into the store. It is the restore
@@ -185,36 +211,53 @@ func (store *Store) isEmpty() (bool, error) {
 	return empty, err
 }
 
-// rememberUnreadKeys makes stream keep the first error of reading a key,
-// and returns the function that reports it once the stream has run.
+// rememberUnreadKeys makes stream keep the first error of reading a key
+// and count the live keys it writes, and returns the function that reports
+// both once the stream has run.
 //
 // A Badger stream logs a key it cannot turn into a list (a value missing
 // from the value log, say) and goes on to the next, so a backup of a
 // damaged store would come out short and report success. The stream calls
 // KeyToListWithThreadId in place of KeyToList when asked to; this one calls
 // the KeyToList that Stream.Backup installs and keeps what it returns.
-func rememberUnreadKeys(stream *badger.Stream) func() error {
+//
+// The iterator a stream hands KeyToList stands on the key's newest version
+// in the stream's snapshot, which is the version a store loaded from the
+// backup shows a reader: the key is live there when that version is
+// neither deleted nor expired.
+func rememberUnreadKeys(stream *badger.Stream) func() (BackupCounts, error) {
 	var mu sync.Mutex
 	var first error
+	var counts BackupCounts
 	stream.UseKeyToListWithThreadId = true
 	stream.KeyToListWithThreadId = func(key []byte, itr *badger.Iterator, _ int) (*pb.KVList, error) {
+		item := itr.Item()
+		live := !item.IsDeletedOrExpired()
+		durable := live && item.ExpiresAt() == 0
 		list, err := stream.KeyToList(key, itr)
+		mu.Lock()
+		defer mu.Unlock()
 		if err != nil {
-			mu.Lock()
 			if first == nil {
 				first = err
 			}
-			mu.Unlock()
+			return list, err
+		}
+		if live {
+			counts.Keys++
+		}
+		if durable {
+			counts.Durable++
 		}
 		return list, err
 	}
 	stream.FinishThread = func(int) (*pb.KVList, error) {
 		return &pb.KVList{}, nil
 	}
-	return func() error {
+	return func() (BackupCounts, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		return first
+		return counts, first
 	}
 }
 
