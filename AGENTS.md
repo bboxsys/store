@@ -78,6 +78,10 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
   commit version, each key a transaction writes counted once, dropped
   once a table's `MaxVersion` reaches them or above `DB.MaxVersion`). A new
   write path goes through `update`, `updateOne`, `commit` or `noteBatch`.
+  After an end without `Close`, `NewStore` counts what Badger replayed
+  into memory tables once (`noteReplayed`: keys only, versions above every
+  table's `MaxVersion`, as marks spread by version), and reads nothing
+  after a clean close (`TestCollectMetricsCountsKeysReplayedAfterAnUncleanEnd`).
   Writes made through `DB` directly, and Load's writes, count once Badger
   writes them to a table. `TestCollectMetricsEstimatesKeys` compares the
   estimate with a counted store before and after a reopen. The sizes come from a walk of the

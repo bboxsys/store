@@ -205,6 +205,7 @@ func openStore(options *Options, logger Logger, opts badger.Options) (*Store, er
 	store.DB = db
 	store.Location = options.Location
 	store.valueThreshold = db.Opts().ValueThreshold
+	store.noteReplayed()
 	return &store, nil
 }
 

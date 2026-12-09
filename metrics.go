@@ -25,7 +25,11 @@ import (
 // its memory tables. Every version of a key and every delete marker counts
 // until a compaction drops it. Writes made around the Store, through DB
 // directly or by Load, count once Badger writes them to a table (at the
-// latest when the store is closed and opened again). A key written twice
+// latest when the store is closed and opened again). After a process ends
+// without Close, NewStore counts the entries Badger replays into memory
+// tables from their logs, whoever wrote them, by reading their keys once:
+// the memory tables', and those of the tables that hold the highest
+// version written to a table. A key written twice
 // in one transaction counts once, as Badger commits it once. Keys dropped
 // from memory tables by DB.DropPrefix or DB.DropAll stop counting at the
 // drop when no write follows it before the next collection, and otherwise

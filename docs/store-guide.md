@@ -616,7 +616,10 @@ m := s.CollectMetrics()
   tables, each key a transaction writes counted once. Every version of a
   key and every delete marker counts until a compaction drops it. Writes
   made through `DB` directly, and those of `Load`, count once Badger
-  writes them to a table. A drop that empties the memory tables and is
+  writes them to a table. After a process ends without `Close` (a kill,
+  an out-of-memory end), the next open counts the entries Badger replays
+  into memory tables from their logs, by reading their keys once, and
+  they count from the open on, whoever wrote them. A drop that empties the memory tables and is
   followed by a write before the next collection keeps counting the
   dropped keys until the next flush or a reopen. On a 100,000-chunk store
   loaded from a backup at a 1 KiB threshold it equalled the exact count

@@ -113,6 +113,48 @@ func flushedVersion(tables []badger.TableInfo) uint64 {
 	return v
 }
 
+// replayMarks is how many marks noteReplayed spreads the replayed entries
+// over, by version: a mark counts until Badger has written all of it to a
+// table, so the more marks, the less is counted twice while Badger writes
+// the replayed memory tables one after another.
+const replayMarks = 1024
+
+// noteReplayed notes the entries Badger replayed into memory tables at the
+// open, from the logs a process left when it ended without Close: they are
+// above every table's MaxVersion, and Badger writes them to tables soon
+// after the open. It reads keys only, of the memory tables and of the
+// tables whose MaxVersion is the highest, and only when Badger holds a
+// version above every table's: after a Close, Badger has written its memory
+// tables and nothing is read.
+func (store *Store) noteReplayed() {
+	flushed := flushedVersion(store.DB.Tables())
+	top := store.DB.MaxVersion()
+	if top <= flushed {
+		return
+	}
+	width := (top - flushed + replayMarks - 1) / replayMarks
+	counts := make([]int64, (top-flushed+width-1)/width)
+	txn := store.DB.NewTransaction(false)
+	defer txn.Discard()
+	it := txn.NewIterator(badger.IteratorOptions{AllVersions: true, SinceTs: flushed})
+	defer it.Close()
+	for it.Rewind(); it.Valid(); it.Next() {
+		if v := it.Item().Version(); v > flushed && v <= top {
+			counts[(v-flushed-1)/width]++
+		}
+	}
+	store.mem.mu.Lock()
+	defer store.mem.mu.Unlock()
+	for i, n := range counts {
+		if n > 0 {
+			store.mem.marks = append(store.mem.marks, memMark{
+				version: min(flushed+uint64(i+1)*width, top),
+				entries: n,
+			})
+		}
+	}
+}
+
 // keySet counts the distinct keys one transaction writes: Badger commits
 // only the last write of a key written twice. It holds a hash of each key,
 // not the key: two keys of one transaction that share a hash count once, an
