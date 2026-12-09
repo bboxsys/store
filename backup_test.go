@@ -57,9 +57,8 @@ type badgerEntry struct {
 }
 
 // badgerEntries reads the store below the package: every key Badger shows
-// a reader, or with allVersions every version a backup carries, which is
-// each key's versions from the newest down to the first deleted or expired
-// one.
+// a reader, or with allVersions each key's versions from the newest down
+// to the first deleted or expired one.
 func badgerEntries(t testing.TB, store *Store, allVersions bool) []badgerEntry {
 	t.Helper()
 	var entries []badgerEntry
@@ -101,11 +100,13 @@ func badgerEntries(t testing.TB, store *Store, allVersions bool) []badgerEntry {
 	return entries
 }
 
-// requireSameStore fails unless got holds exactly what want holds.
+// requireSameStore fails unless got, loaded from a backup of want, holds
+// exactly what a reader of want sees: every live key at its newest
+// version, and no other version, deleted key or expired key.
 func requireSameStore(t testing.TB, want, got *Store) {
 	t.Helper()
+	w := badgerEntries(t, want, false)
 	for _, allVersions := range []bool{false, true} {
-		w := badgerEntries(t, want, allVersions)
 		g := badgerEntries(t, got, allVersions)
 		require.Equal(t, len(w), len(g), "number of entries (all versions: %v)", allVersions)
 		for i := range w {
@@ -220,21 +221,17 @@ func TestBackupAndLoadEveryKindOfData(t *testing.T) {
 	assert.Greater(t, len(backup), 3*backupBlockSize, "the large values span several blocks")
 	restored, dir := restore(t, backup)
 
-	// Everything Badger holds, key by key and version by version.
+	// Every live key at its newest version, key by key, and nothing else.
 	requireSameStore(t, source, restored)
-	all := badgerEntries(t, restored, true)
-	gone := map[string]bool{}
-	for _, e := range all {
-		if e.Gone {
-			gone[e.Key] = true
-		}
+	held := map[string]int{}
+	for _, e := range badgerEntries(t, restored, true) {
+		held[e.Key]++
 	}
-	for _, key := range []string{"gone:one", "gone:tx", "tmp:0", "tmp:4"} {
-		assert.True(t, gone[key], "the delete of %q is in the backup", key)
+	for _, key := range []string{"gone:one", "gone:tx", "tmp:0", "tmp:4", "ttl:gone"} {
+		assert.Zero(t, held[key], "nothing of %q is in the backup", key)
 	}
-	if expires {
-		assert.True(t, gone["ttl:gone"], "the expired key is in the backup, without its value")
-	}
+	assert.Equal(t, 1, held["counter:hits"], "the newest of four versions")
+	assert.Equal(t, 1, held["back:again"], "the write after the delete")
 
 	// And the same through the package.
 	var u User
@@ -986,4 +983,85 @@ func TestBackupCountsAreZeroOnAFailure(t *testing.T) {
 	counts, err = store.BackupCounted(io.Discard)
 	assert.ErrorIs(t, err, badger.ErrDBClosed)
 	assert.Zero(t, counts)
+}
+
+// TestFullBackupHoldsTheNewestVersionOnly writes values, overwrites or
+// deletes them, and finds the first values nowhere in the backup's bytes,
+// while Badger still holds them: in the memory tables, and in the tables
+// after a reopen; beside their keys, and in the value log.
+func TestFullBackupHoldsTheNewestVersionOnly(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name      string
+		threshold int64
+		size      int
+	}{
+		{name: "beside the keys", size: 64},
+		{name: "in the value log", threshold: 1024, size: 4096},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			options := &Options{Location: dir, Logger: quietLogger{}, ValueThreshold: c.threshold}
+			store, err := NewStore(options)
+			require.NoError(t, err)
+
+			old := map[string][]byte{}
+			newest := map[string][]byte{}
+			put := func(key string, seed int64) []byte {
+				v := randomBytes(seed, c.size)
+				require.NoError(t, store.Update(func(tx *Tx) error { return tx.Put(key, v) }))
+				return v
+			}
+			for i := 0; i < 20; i++ {
+				key := fmt.Sprintf("seed:%02d", i)
+				old[key] = put(key, int64(1000+i))
+				newest[key] = put(key, int64(2000+i))
+			}
+			old["deleted"] = put("deleted", 3000)
+			require.NoError(t, store.DeleteOneByKey("deleted"))
+			old["expired"] = randomBytes(3001, c.size)
+			require.NoError(t, store.DB.Update(func(txn *badger.Txn) error {
+				e := badger.NewEntry([]byte("expired"), old["expired"])
+				e.ExpiresAt = uint64(time.Now().Add(-time.Hour).Unix())
+				return txn.SetEntry(e)
+			}))
+			old["discard"] = put("discard", 3002)
+			require.NoError(t, store.DB.Update(func(txn *badger.Txn) error {
+				return txn.SetEntry(badger.NewEntry([]byte("discard"), randomBytes(3003, c.size)).WithDiscard())
+			}))
+			newest["discard"] = put("discard", 3004)
+
+			check := func(when string) {
+				versions := map[string]int{}
+				for _, e := range badgerEntries(t, store, true) {
+					versions[e.Key]++
+				}
+				require.Equal(t, 2, versions["seed:00"], "Badger still holds the first value %s", when)
+
+				var buf bytes.Buffer
+				counts, err := store.BackupCounted(&buf)
+				require.NoError(t, err)
+				backup := buf.Bytes()
+				assert.Equal(t, int64(len(newest)), counts.Keys, when)
+				assert.Equal(t, backup, backupBytes(t, store), "Backup writes what BackupCounted writes %s", when)
+				for key, v := range old {
+					assert.False(t, bytes.Contains(backup, v), "an earlier value of %q is in the backup %s", key, when)
+				}
+				for key, v := range newest {
+					assert.True(t, bytes.Contains(backup, v), "the value of %q is in the backup %s", key, when)
+				}
+
+				restored, _ := restore(t, backup)
+				requireSameStore(t, store, restored)
+			}
+			check("in the memory tables")
+			require.NoError(t, store.Close())
+			store, err = NewStore(options)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			require.NotEmpty(t, store.DB.Tables())
+			check("in the tables")
+		})
+	}
 }

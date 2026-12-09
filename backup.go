@@ -2,7 +2,6 @@ package store
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -106,18 +105,18 @@ func (store *Store) Backup(w io.Writer) error {
 // the backup whole or not at all, and the counts are of that snapshot, not
 // of the store before or after. The snapshot is of the whole database, not
 // of the prefixes read as JSON: raw and binary values, sequence leases,
-// TTLs and user meta bytes are all in it. A key deleted or expired before
-// the snapshot is not restored.
+// TTLs and user meta bytes are all in it. It holds the newest version of
+// each live key and nothing else: no value a key held before its newest
+// write, and nothing of a key deleted or expired before the snapshot, even
+// while Badger still keeps those versions on disk.
 //
 // The backup is not compressed and w is written in blocks of about 1 MiB;
 // wrap w to compress or encrypt. BackupCounted reads on a goroutine of its
 // own while it writes, with at most about 8 MiB read and not yet written,
-// whatever the size of the store: a slow w holds the read back. One key's
-// versions are never split, so a key larger than that is held alone, and
-// while w takes it the read holds the next: the bound is the larger of
-// about 8 MiB and twice the largest key's versions. Overwritten values that
-// Badger has not compacted away yet are written too, so a backup can be
-// larger than the live data. When BackupCounted returns an error, what w
+// whatever the size of the store: a slow w holds the read back. A value is
+// never split, so a key larger than that is held alone, and while w takes
+// it the read holds the next: the bound is the larger of about 8 MiB and
+// twice the largest value. When BackupCounted returns an error, what w
 // received is not a backup and Load refuses it, and the counts are zero. It
 // holds its read transaction until it returns, so a slow w delays the
 // reclaiming of overwritten data for that long and nothing else. On a
@@ -245,17 +244,18 @@ func (b *byteBudget) release(n int64) {
 // room for it. It counts the live and durable keys of its snapshot. It
 // stops when stop is closed.
 //
-// What it writes for a key is what Badger's Stream.Backup writes: the
-// key's versions from the newest down to the first one that is deleted or
-// expired, or that discards the versions below it, which is followed by a
-// delete marker one version lower. A value Badger cannot read fails the
-// backup, where Badger's own stream would write it empty.
+// It writes the newest version of each live key, as Badger's
+// Stream.Backup writes that version: no older version, and nothing for a
+// key whose newest version is deleted or expired. A value Badger cannot
+// read fails the backup, where Badger's own stream would write it empty.
 func (store *Store) readStream(free <-chan []byte, full chan<- []byte, stop <-chan struct{}, budget *byteBudget) (BackupCounts, error) {
 	var counts BackupCounts
 	err := store.DB.View(func(txn *badger.Txn) error {
+		// Without AllVersions Badger gives the newest version of each key
+		// and passes over the keys whose newest version is deleted or
+		// expired.
 		opts := badger.DefaultIteratorOptions
 		opts.PrefetchValues = false
-		opts.AllVersions = true
 		it := txn.NewIterator(opts)
 		defer it.Close()
 
@@ -283,23 +283,11 @@ func (store *Store) readStream(free <-chan []byte, full chan<- []byte, stop <-ch
 			}
 		}
 
-		var key []byte
-		ended := false // the versions left of key are not in the backup
 		for it.Rewind(); it.Valid(); it.Next() {
 			item := it.Item()
-			if bytes.Equal(item.Key(), key) {
-				if ended {
-					continue
-				}
-			} else {
-				key = append(key[:0], item.Key()...)
-				ended = false
-				if !item.IsDeletedOrExpired() {
-					counts.Keys++
-					if item.ExpiresAt() == 0 {
-						counts.Durable++
-					}
-				}
+			counts.Keys++
+			if item.ExpiresAt() == 0 {
+				counts.Durable++
 			}
 			if list == nil {
 				if err := take(); err != nil {
@@ -308,22 +296,15 @@ func (store *Store) readStream(free <-chan []byte, full chan<- []byte, stop <-ch
 			}
 
 			kv := streamKV{
-				key:       key,
+				key:       item.Key(),
 				userMeta:  item.UserMeta(),
 				version:   item.Version(),
 				expiresAt: item.ExpiresAt(),
 			}
-			gone := item.IsDeletedOrExpired()
-			if gone && !expired(kv.expiresAt) {
-				kv.meta = badgerBitDelete
+			if item.DiscardEarlierVersions() {
+				kv.meta = badgerBitDiscardEarlierVersions
 			}
-			discard := item.DiscardEarlierVersions()
-			if discard {
-				kv.meta |= badgerBitDiscardEarlierVersions
-			}
-			if gone {
-				list = kv.append(list)
-			} else if err := item.Value(func(val []byte) error {
+			if err := item.Value(func(val []byte) error {
 				// Badger logs a value it cannot read from the value log
 				// and hands out an empty one; only a value kept beside
 				// its key can be empty.
@@ -336,11 +317,6 @@ func (store *Store) readStream(free <-chan []byte, full chan<- []byte, stop <-ch
 			}); err != nil {
 				return fmt.Errorf("a value could not be read: %w", err)
 			}
-			if discard {
-				marker := streamKV{key: key, version: kv.version - 1, meta: badgerBitDelete, noUserMeta: true}
-				list = marker.append(list)
-			}
-			ended = gone || discard
 
 			if len(list)-8 >= backupListBytes {
 				if err := send(); err != nil {
@@ -356,24 +332,15 @@ func (store *Store) readStream(free <-chan []byte, full chan<- []byte, stop <-ch
 	return counts, err
 }
 
-// expired reports whether a version with this expiry has expired, as
-// Badger decides it.
-func expired(expiresAt uint64) bool {
-	return expiresAt != 0 && expiresAt <= uint64(time.Now().Unix())
-}
-
-// Badger's meta bits a backup carries (badger/v4 value.go).
-const (
-	badgerBitDelete                 byte = 1 << 0
-	badgerBitDiscardEarlierVersions byte = 1 << 2
-)
+// badgerBitDiscardEarlierVersions is the one meta bit a backup carries
+// (badger/v4 value.go).
+const badgerBitDiscardEarlierVersions byte = 1 << 2
 
 // streamKV is one entry of Badger's backup stream: a pb.KV, encoded as
 // protobuf by hand so that a list is built in one buffer.
 type streamKV struct {
 	key, value []byte
 	userMeta   byte
-	noUserMeta bool // the delete marker below a version that discards: no user meta at all
 	version    uint64
 	expiresAt  uint64
 	meta       byte
@@ -388,9 +355,7 @@ func (kv streamKV) append(list []byte) []byte {
 	if len(kv.value) > 0 {
 		size += bytesField(len(kv.value))
 	}
-	if !kv.noUserMeta {
-		size += bytesField(1)
-	}
+	size += bytesField(1)
 	if kv.version != 0 {
 		size += 1 + uvarintLen(kv.version)
 	}
@@ -405,9 +370,7 @@ func (kv streamKV) append(list []byte) []byte {
 	if len(kv.value) > 0 {
 		list = appendBytes(list, 2, kv.value)
 	}
-	if !kv.noUserMeta {
-		list = append(list, 3<<3|2, 1, kv.userMeta)
-	}
+	list = append(list, 3<<3|2, 1, kv.userMeta)
 	if kv.version != 0 {
 		list = append(list, 4<<3|0)
 		list = binary.AppendUvarint(list, kv.version)

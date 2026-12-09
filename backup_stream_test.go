@@ -181,18 +181,39 @@ func putEveryKindOfVersion(t testing.TB, store *Store) {
 	set("discard:top", randomBytes(10, 2000), func(e *badger.Entry) *badger.Entry { return e.WithDiscard().WithMeta(5) })
 }
 
-// TestBackupWritesWhatBadgersStreamWrites holds the backup's own read to
-// Badger's Stream.Backup, which v0.5.0 used: the same entries in the same
-// order, versions, meta and all. The value-pointer bit, which Badger's
-// stream copies from the source and its load clears, is left out.
-func TestBackupWritesWhatBadgersStreamWrites(t *testing.T) {
+// newestLive keeps, of Badger's backup stream, what a backup holds: the
+// newest version of each key, unless it is deleted or expired.
+func newestLive(entries []streamEntry) []streamEntry {
+	var out []streamEntry
+	now := uint64(time.Now().Unix())
+	for i, e := range entries {
+		if i > 0 && entries[i-1].Key == e.Key {
+			continue
+		}
+		deleted := e.Meta != "" && e.Meta[0]&1 != 0
+		if deleted || (e.ExpiresAt != 0 && e.ExpiresAt <= now) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// TestBackupWritesTheNewestOfBadgersStream holds the backup's own read to
+// Badger's Stream.Backup, which v0.5.0 used, kept to the newest version of
+// each live key: the same entries in the same order, versions, meta and
+// all. The value-pointer bit, which Badger's stream copies from the source
+// and its load clears, is left out.
+func TestBackupWritesTheNewestOfBadgersStream(t *testing.T) {
 	t.Parallel()
 	store, err := NewStore(&Options{Location: t.TempDir(), Logger: quietLogger{}, ValueThreshold: 1024})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 	putEveryKindOfVersion(t, store)
 
-	want, _ := decodeStream(t, badgerStream(t, store))
+	all, _ := decodeStream(t, badgerStream(t, store))
+	want := newestLive(all)
+	require.Less(t, len(want), len(all), "Badger's stream holds older versions and deletes")
 	counts, err := store.BackupCounted(io.Discard)
 	require.NoError(t, err)
 	got, lists := decodeStream(t, unframe(t, backupBytes(t, store)))
@@ -218,11 +239,12 @@ func TestBackupWritesWhatBadgersStreamWrites(t *testing.T) {
 	for _, e := range got {
 		seen[e.Key]++
 	}
-	assert.Equal(t, 3, seen["discard"], "two versions and the delete marker below the one that discards")
-	assert.Equal(t, 2, seen["discard:top"])
-	assert.Equal(t, 1, seen["deleted"], "the delete, not the value below it")
-	assert.Equal(t, 1, seen["ttl:past"])
-	assert.Equal(t, 4, seen["over"])
+	assert.Equal(t, 1, seen["discard"], "the newest version alone")
+	assert.Equal(t, 1, seen["discard:top"])
+	assert.Zero(t, seen["deleted"], "nothing of a deleted key")
+	assert.Zero(t, seen["ttl:past"], "nothing of an expired key")
+	assert.Equal(t, 1, seen["over"])
+	assert.Equal(t, 1, seen["again"])
 	assert.Equal(t, int64(400+8), counts.Keys, "small, large, empty, meta, ttl:future, over, over:large, again, discard, discard:top")
 	assert.Equal(t, counts.Keys-1, counts.Durable)
 }
@@ -246,16 +268,15 @@ func TestLoadReadsABackupOfBadgersStream(t *testing.T) {
 	_, lists := decodeStream(t, raw)
 	require.Greater(t, slices.Max(lists), 2*backupListBytes, "a list longer than Load hands Badger")
 
-	// Below a version that discards, the source still holds the older
-	// versions and the backup a delete marker, so the stores are compared
-	// through their backups.
+	// Badger's stream carries older versions and deletes; the backups of
+	// the two stores, the newest live versions alone, are the same.
 	restored, _ := restore(t, frame(t, raw))
 	assert.Equal(t, unframe(t, backupBytes(t, source)), unframe(t, backupBytes(t, restored)))
 	assert.Equal(t, badgerEntries(t, source, false), badgerEntries(t, restored, false))
 }
 
 // TestLoadInPartsKeepsTheStoreAhead loads a backup in many parts and
-// checks that what Badger counts across them is right: every version is
+// checks that what Badger counts across them is right: every key is
 // there, and a write after the load is newer than every loaded one.
 func TestLoadInPartsKeepsTheStoreAhead(t *testing.T) {
 	t.Parallel()
