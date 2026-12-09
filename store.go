@@ -871,10 +871,16 @@ func (store *Store) GarbageCollection() error {
 }
 
 // StartGC runs value-log garbage collection on the given interval until ctx is
-// cancelled, returning immediately (GC runs on its own goroutine). Badger only
-// reclaims value-log space when RunValueLogGC is called, so a long-running
-// service should start this once after opening the store. Each tick runs GC
-// repeatedly until badger reports nothing left to rewrite.
+// cancelled or the store is closed, returning immediately (GC runs on its own
+// goroutine). Badger only reclaims value-log space when RunValueLogGC is
+// called, so a long-running service whose values reach the value log (see
+// Options.ValueThreshold) should start this once after opening the store.
+// Each tick runs GC repeatedly until badger reports nothing left to rewrite.
+//
+// A value-log file is rewritten once at least half of it is overwritten or
+// deleted data that compaction has found, and never while it is the file
+// being written to, so the value log can stay up to about twice its live
+// data between collections.
 func (store *Store) StartGC(ctx context.Context, interval time.Duration) {
 	go func() {
 		ticker := time.NewTicker(interval)
@@ -884,19 +890,31 @@ func (store *Store) StartGC(ctx context.Context, interval time.Duration) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				for {
-					err := store.DB.RunValueLogGC(0.5)
-					if err == nil {
-						continue // reclaimed a file; keep going
-					}
-					if !errors.Is(err, badger.ErrNoRewrite) {
-						store.Logger.Warn("store: value-log GC error: " + err.Error())
-					}
-					break
+				if store.DB.IsClosed() {
+					return
 				}
+				store.collectValueLog(ctx)
 			}
 		}
 	}()
+}
+
+// collectValueLog runs value-log GC until there is nothing left to rewrite,
+// ctx ends or the store closes.
+func (store *Store) collectValueLog(ctx context.Context) {
+	for ctx.Err() == nil {
+		err := store.DB.RunValueLogGC(0.5)
+		switch {
+		case err == nil:
+			continue // reclaimed a file; keep going
+		case errors.Is(err, badger.ErrNoRewrite):
+		case errors.Is(err, badger.ErrRejected):
+			// Another collection is running, or the store is closing.
+		default:
+			store.Logger.Warn("store: value-log GC error: " + err.Error())
+		}
+		return
+	}
 }
 
 // GetMetrics returns basic size metrics. Prefer CollectMetrics.

@@ -1,11 +1,15 @@
 package store
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/assert"
@@ -20,6 +24,9 @@ func valueLogBytes(t testing.TB, dir string) int64 {
 	var n int64
 	for _, f := range files {
 		fi, err := os.Stat(f)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // removed by a collection since the glob
+		}
 		require.NoError(t, err)
 		n += fi.Size()
 	}
@@ -113,6 +120,79 @@ func TestValueThresholdMovesLargeValues(t *testing.T) {
 	assert.Error(t, err, "Badger refuses a threshold above 1 MiB")
 }
 
+// TestStartGCReclaimsTheValueLog overwrites every value of a store whose
+// values are in the value log and checks that the GC loop gives the space
+// back once compaction has found the old versions.
+func TestStartGCReclaimsTheValueLog(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	options := &Options{Location: dir, Logger: quietLogger{}, ValueThreshold: 1024}
+	opts := badgerOptions(options, quietLogger{})
+	opts.ValueLogFileSize = 1 << 20 // the smallest Badger allows, so that the log has many files
+	// A close then flushes the memory table and compacts it into the
+	// tables, which is what tells the value log which values are gone.
+	opts.CompactL0OnClose = true
+	store, err := openStore(options, quietLogger{}, opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	const keys, size = 1000, 4096
+	write := func(fill byte) {
+		value := []byte(strings.Repeat(string(fill), size))
+		for from := 0; from < keys; from += 100 {
+			require.NoError(t, store.Update(func(tx *Tx) error {
+				for i := from; i < from+100; i++ {
+					if err := tx.Put(fmt.Sprintf("k:%04d", i), value); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+		}
+	}
+	write('a')
+	write('b')
+	write('c')
+	live := int64(keys * size)
+	before := valueLogBytes(t, dir)
+	require.Greater(t, before, 2*live, "three generations of every value are in the log")
+
+	require.NoError(t, store.Close())
+	store, err = openStore(options, quietLogger{}, opts)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store.StartGC(ctx, 10*time.Millisecond)
+	deadline := time.Now().Add(30 * time.Second)
+	for valueLogBytes(t, dir) > 2*live && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	after := valueLogBytes(t, dir)
+	assert.LessOrEqual(t, after, 2*live, "the GC loop gave back the overwritten values (from %d bytes)", before)
+
+	var got []byte
+	require.NoError(t, store.View(func(tx *Tx) error {
+		got, err = tx.Get("k:0500")
+		return err
+	}))
+	assert.Equal(t, []byte(strings.Repeat("c", size)), got)
+}
+
+// TestStartGCStopsWithTheStore checks that the loop ends when the store is
+// closed under it, without a warning for each tick.
+func TestStartGCStopsWithTheStore(t *testing.T) {
+	t.Parallel()
+	logger := &countingLogger{}
+	store, err := NewStore(&Options{Location: t.TempDir(), Logger: logger, ValueThreshold: 1024})
+	require.NoError(t, err)
+	store.StartGC(context.Background(), time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	require.NoError(t, store.Close())
+	time.Sleep(50 * time.Millisecond)
+	assert.Zero(t, logger.warnings.Load(), "a closed store is not a GC error")
+}
+
 func TestOptionsKeepBadgerDefaults(t *testing.T) {
 	t.Parallel()
 	opts := badgerOptions(&Options{Location: "dir"}, quietLogger{})
@@ -128,3 +208,12 @@ func TestOptionsKeepBadgerDefaults(t *testing.T) {
 	assert.Equal(t, int64(16<<20), opts.BlockCacheSize)
 }
 
+// countingLogger counts the warnings and errors the store logs.
+type countingLogger struct {
+	warnings atomic.Int64
+}
+
+func (*countingLogger) Debug(string)   {}
+func (*countingLogger) Info(string)    {}
+func (l *countingLogger) Warn(string)  { l.warnings.Add(1) }
+func (l *countingLogger) Error(string) { l.warnings.Add(1) }
