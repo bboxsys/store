@@ -38,8 +38,10 @@ var ErrStop = errors.New("store: stop scan")
 // a write that may grow with its input checks Tx.Fits first and splits
 // itself over several transactions.
 func (store *Store) Update(fn func(tx *Tx) error) error {
-	return store.DB.Update(func(txn *badger.Txn) error {
-		return fn(newTx(txn, store))
+	return store.update(func(txn *badger.Txn) (int64, error) {
+		tx := newTx(txn, store)
+		err := fn(tx)
+		return tx.count - txnMarkerEntries, err
 	})
 }
 

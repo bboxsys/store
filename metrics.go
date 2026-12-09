@@ -20,11 +20,13 @@ import (
 // SizeTotal every file of the store's directory, the memory tables' logs
 // and the manifest included, and the directory itself, as du counts it.
 //
-// NumKeys is an estimate, the sum of the key counts in Badger's table
-// index: every version of a key and every delete marker counts until a
-// compaction drops it, and the keys still in the memory tables count only
-// once those are written to a table. LevelSizes and NumTables come from
-// the same index.
+// NumKeys is an estimate: the sum of the key counts in Badger's table
+// index, and the entries this Store has written that Badger still holds in
+// its memory tables. Every version of a key and every delete marker counts
+// until a compaction drops it. Writes made around the Store, through DB
+// directly or by Load, count once Badger writes them to a table (at the
+// latest when the store is closed and opened again). LevelSizes and
+// NumTables come from the table index alone.
 type Metrics struct {
 	SizeLsm          int64          `json:"size_lsm"`
 	SizeVLog         int64          `json:"size_vlog"`
@@ -78,6 +80,7 @@ func (s *Store) CollectMetrics() *Metrics {
 		levelMap[t.Level] = lm
 		m.NumKeys += int64(t.KeyCount)
 	}
+	m.NumKeys += s.mem.pending(flushedVersion(tables))
 	m.NumTables = len(tables)
 	m.NumLevels = len(levelMap)
 	for _, lm := range levelMap {

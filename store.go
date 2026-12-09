@@ -48,6 +48,9 @@ type Store struct {
 	// valueThreshold is Badger's value threshold as the store was opened
 	// with it; zero for a Store not built by NewStore.
 	valueThreshold int64
+
+	// mem follows the writes Badger may still hold in memory tables.
+	mem memWrites
 }
 
 // Options configures a Store. Application and Component are only used to
@@ -252,7 +255,7 @@ func (store *Store) GetKeyExists(key string) (bool, error) {
 // PutOne stores obj as JSON under key.
 func (store *Store) PutOne(key string, obj interface{}) error {
 	store.putOps.Add(1)
-	return store.DB.Update(func(txn *badger.Txn) error {
+	return store.updateOne(func(txn *badger.Txn) error {
 		value, err := json.Marshal(obj)
 		if err != nil {
 			return err
@@ -264,7 +267,7 @@ func (store *Store) PutOne(key string, obj interface{}) error {
 // PutOneWithTTL stores obj as JSON under key with an expiry.
 func (store *Store) PutOneWithTTL(key string, obj interface{}, ttl time.Duration) error {
 	store.putOps.Add(1)
-	return store.DB.Update(func(txn *badger.Txn) error {
+	return store.updateOne(func(txn *badger.Txn) error {
 		value, err := json.Marshal(obj)
 		if err != nil {
 			return err
@@ -277,7 +280,7 @@ func (store *Store) PutOneWithTTL(key string, obj interface{}, ttl time.Duration
 // PutOneWithTTLAndMeta stores obj with an expiry and a user meta byte.
 func (store *Store) PutOneWithTTLAndMeta(key string, obj interface{}, ttl time.Duration, meta byte) error {
 	store.putOps.Add(1)
-	return store.DB.Update(func(txn *badger.Txn) error {
+	return store.updateOne(func(txn *badger.Txn) error {
 		value, err := json.Marshal(obj)
 		if err != nil {
 			return err
@@ -290,7 +293,7 @@ func (store *Store) PutOneWithTTLAndMeta(key string, obj interface{}, ttl time.D
 // PutOneRaw stores a string value verbatim.
 func (store *Store) PutOneRaw(key string, obj string) error {
 	store.putOps.Add(1)
-	return store.DB.Update(func(txn *badger.Txn) error {
+	return store.updateOne(func(txn *badger.Txn) error {
 		return txn.Set([]byte(key), []byte(obj))
 	})
 }
@@ -298,7 +301,7 @@ func (store *Store) PutOneRaw(key string, obj string) error {
 // PutOneRawWithTTL stores a string value verbatim with an expiry.
 func (store *Store) PutOneRawWithTTL(key string, obj string, ttl time.Duration) error {
 	store.putOps.Add(1)
-	return store.DB.Update(func(txn *badger.Txn) error {
+	return store.updateOne(func(txn *badger.Txn) error {
 		e := badger.NewEntry([]byte(key), []byte(obj)).WithTTL(ttl)
 		return txn.SetEntry(e)
 	})
@@ -307,7 +310,7 @@ func (store *Store) PutOneRawWithTTL(key string, obj string, ttl time.Duration) 
 // PutOneRawWithTTLAndMeta stores a string value verbatim with an expiry and meta byte.
 func (store *Store) PutOneRawWithTTLAndMeta(key string, obj string, ttl time.Duration, meta byte) error {
 	store.putOps.Add(1)
-	return store.DB.Update(func(txn *badger.Txn) error {
+	return store.updateOne(func(txn *badger.Txn) error {
 		e := badger.NewEntry([]byte(key), []byte(obj)).WithMeta(meta).WithTTL(ttl)
 		return txn.SetEntry(e)
 	})
@@ -342,7 +345,11 @@ func (store *Store) PutSlice(prefix string, id string, objs interface{}) error {
 	default:
 		return errors.New("did not detect the type")
 	}
-	return wb.Flush()
+	if err := wb.Flush(); err != nil {
+		return err
+	}
+	store.noteBatch(int64(reflect.ValueOf(objs).Len()))
+	return nil
 }
 
 // PutJSONPipe reads a JSON array of objects from stream and stores each under
@@ -365,6 +372,7 @@ func (store *Store) PutStream(prefix string, r io.Reader) error {
 	// opening one transaction per object, which is far faster for bulk ingest.
 	wb := store.DB.NewWriteBatch()
 	defer wb.Cancel()
+	var written int64
 	for decoder.More() {
 		var obj interface{}
 		err := decoder.Decode(&obj)
@@ -391,12 +399,17 @@ func (store *Store) PutStream(prefix string, r io.Reader) error {
 		if err := wb.Set([]byte(fmt.Sprintf("%s:%s", prefix, uuid)), value); err != nil {
 			return fmt.Errorf("PutStream: error writing object: %w", err)
 		}
+		written++
 	}
 	token, err = decoder.Token()
 	if err != nil {
 		return fmt.Errorf("reading closing token %v: %w", token, err)
 	}
-	return wb.Flush()
+	if err := wb.Flush(); err != nil {
+		return err
+	}
+	store.noteBatch(written)
+	return nil
 }
 
 // Filter matches documents whose gjson Path evaluates to Value.
@@ -834,21 +847,24 @@ func (store *Store) DeleteKeys(keysForDelete [][]byte) error {
 	// a fresh transaction below and discarding via the closure ensures the
 	// replacement transaction is cleaned up too, not just the first one.
 	defer func() { txn.Discard() }()
+	var n int64 // deletes in txn
 	for _, key := range keysForDelete {
 		err := txn.Delete(key)
 		if err == badger.ErrTxnTooBig {
 			store.Logger.Info("got badger.ErrTxnTooBig - committing and creating new transaction")
-			if err := txn.Commit(); err != nil {
+			if err := store.commit(txn, n); err != nil {
 				return err
 			}
 			txn = store.DB.NewTransaction(true)
+			n = 0
 			err = txn.Delete(key)
 		}
 		if err != nil {
 			return err
 		}
+		n++
 	}
-	return txn.Commit()
+	return store.commit(txn, n)
 }
 
 // DeleteByMeta deletes every key whose user meta byte equals meta, then runs
@@ -881,7 +897,7 @@ func (store *Store) DeleteByMeta(meta byte) error {
 // DeleteOneByKey deletes a single key.
 func (store *Store) DeleteOneByKey(key string) error {
 	store.deleteOps.Add(1)
-	return store.DB.Update(func(txn *badger.Txn) error {
+	return store.updateOne(func(txn *badger.Txn) error {
 		return txn.Delete([]byte(key))
 	})
 }

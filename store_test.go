@@ -299,10 +299,11 @@ func TestCollectMetrics(t *testing.T) {
 	putUsers(t, store)
 	m := store.CollectMetrics()
 	assert.Equal(t, int64(len(tcs)), m.PutOps)
-	assert.Zero(t, m.NumKeys, "keys still in the memory table are not counted")
+	assert.Zero(t, m.NumTables)
+	assert.Equal(t, int64(len(tcs)), m.NumKeys, "keys still in the memory table count")
 	assert.Positive(t, m.SizeTotal)
 
-	// Closed, the memory table is written to a table, which counts.
+	// Closed, the memory table is written to a table, which counts instead.
 	require.NoError(t, store.Close())
 	store = openAt(t, dir)
 	m = store.CollectMetrics()
