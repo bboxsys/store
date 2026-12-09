@@ -619,9 +619,8 @@ m := s.CollectMetrics()
   writes them to a table. After a process ends without `Close` (a kill,
   an out-of-memory end), the next open counts the entries Badger replays
   into memory tables from their logs, by reading their keys once, and
-  they count from the open on, whoever wrote them. A drop that empties the memory tables and is
-  followed by a write before the next collection keeps counting the
-  dropped keys until the next flush or a reopen. On a 100,000-chunk store
+  they count from the open on, whoever wrote them. Keys a `DB.DropPrefix` or `DB.DropAll` drops from
+  the memory tables keep counting until the next flush or a reopen. On a 100,000-chunk store
   loaded from a backup at a 1 KiB threshold it equalled the exact count
   (950,639); v0.6.0 gave 6.5 percent above on the same store, from the
   older versions its backup carried.

@@ -65,28 +65,17 @@ func (m *memWrites) note(store *Store, version uint64, n int64) {
 }
 
 // pending drops the marks Badger has written to a table, by the highest
-// version among the tables, and the marks above the highest version Badger
-// holds anywhere, and returns the entries of the others.
+// version among the tables, and returns the entries of the others.
 //
-// A write is in a memory table once its commit returns, so a mark's version
-// is at most Badger's highest version from then on, until a drop
-// (DB.DropPrefix, DB.DropAll) empties the memory tables. A drop that leaves
-// no table above a mark's version and is not followed by another write
-// leaves the store's highest version below it: the mark is gone. live is
-// read under the lock, after every mark noted so far, so that a commit noted
-// meanwhile is not taken for dropped.
-func (m *memWrites) pending(flushed uint64, live func() uint64) int64 {
+// It does not ask Badger for its highest version: DB.MaxVersion reads the
+// memory table's version without the lock Badger's writer takes, a race.
+// So a drop (DB.DropPrefix, DB.DropAll) that empties the memory tables
+// leaves their marks counted until Badger next writes a memory table to a
+// table, or until the store is opened again.
+func (m *memWrites) pending(flushed uint64) int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.dropFlushed(flushed)
-	if len(m.marks) > 0 {
-		top := live()
-		k := len(m.marks)
-		for k > 0 && m.marks[k-1].version > top {
-			k--
-		}
-		m.marks = m.marks[:k]
-	}
 	var n int64
 	for _, mark := range m.marks {
 		n += mark.entries

@@ -76,7 +76,8 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
   `TableInfo.KeyCount` plus the entries the store's own writes left in
   Badger's memory tables (`memWrites` in `memkeys.go`: marks of entries by
   commit version, each key a transaction writes counted once, dropped
-  once a table's `MaxVersion` reaches them or above `DB.MaxVersion`). A new
+  once a table's `MaxVersion` reaches them; never through `DB.MaxVersion`,
+  which reads the memory table without Badger's write lock, a race). A new
   write path goes through `update`, `updateOne`, `commit` or `noteBatch`.
   After an end without `Close`, `NewStore` counts what Badger replayed
   into memory tables once (`noteReplayed`: keys only, versions above every

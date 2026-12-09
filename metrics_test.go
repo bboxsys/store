@@ -167,19 +167,11 @@ func TestMemWritesAreBounded(t *testing.T) {
 		require.LessOrEqual(t, len(m.marks), memMarksMax)
 	}
 	m.note(store, 7, 5) // a version below the last mark's joins it
-	live := func() uint64 { return writes }
-	assert.Equal(t, int64(writes*memMarkEntries+5), m.pending(0, live))
-	assert.Equal(t, int64(memMarkEntries+5), m.pending(writes-1, live), "only the newest mark is above")
-	assert.Zero(t, m.pending(writes, live))
+	assert.Equal(t, int64(writes*memMarkEntries+5), m.pending(0))
+	assert.Equal(t, int64(memMarkEntries+5), m.pending(writes-1), "only the newest mark is above")
+	assert.Zero(t, m.pending(writes))
 	m.note(store, writes+1, 0)
-	assert.Zero(t, m.pending(0, live), "nothing written, nothing noted")
-
-	for v := uint64(1); v <= 3; v++ {
-		m.note(store, writes+v*memMarkEntries, memMarkEntries)
-	}
-	assert.Equal(t, int64(2*memMarkEntries), m.pending(writes, func() uint64 { return writes + 2*memMarkEntries }),
-		"a mark above the highest version Badger holds was dropped")
-	assert.Zero(t, m.pending(0, func() uint64 { return 0 }))
+	assert.Zero(t, m.pending(0), "nothing written, nothing noted")
 }
 
 // estimateAround writes with write, then reads the estimate before and
@@ -236,7 +228,7 @@ func TestCollectMetricsCountsAKeyWrittenTwiceOnce(t *testing.T) {
 // TestCollectMetricsForgetsADroppedMemoryTable drops, through Badger, keys
 // that were all in memory tables: Badger writes no table for them, and the
 // estimate no longer counts them.
-func TestCollectMetricsForgetsADroppedMemoryTable(t *testing.T) {
+func TestCollectMetricsForgetsADroppedMemoryTableAtTheReopen(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
 		name string
@@ -255,9 +247,40 @@ func TestCollectMetricsForgetsADroppedMemoryTable(t *testing.T) {
 			require.NoError(t, c.drop(store))
 			exact, _ := liveKeys(t, store)
 			require.Zero(t, exact)
+			// The drop's keys may still count until a flush; a reopen
+			// forgets them.
+			dir := store.Location
+			require.NoError(t, store.Close())
+			store = openAt(t, dir)
 			m := store.CollectMetrics()
 			t.Logf("estimate %d, tables %d", m.NumKeys, len(store.DB.Tables()))
-			assert.Zero(t, m.NumKeys, "a dropped key is still counted")
+			assert.Zero(t, m.NumKeys, "a dropped key is still counted after a reopen")
 		})
+	}
+}
+
+// TestCollectMetricsRunsBesideWrites collects while writers commit, so that
+// the race detector sees every read CollectMetrics makes of Badger's state.
+func TestCollectMetricsRunsBesideWrites(t *testing.T) {
+	t.Parallel()
+	store := openAt(t, t.TempDir())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 3000; i++ {
+			if err := store.PutOneRaw(fmt.Sprintf("k:%06d", i), "v"); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			assert.Positive(t, store.CollectMetrics().NumKeys)
+			return
+		default:
+			store.CollectMetrics()
+		}
 	}
 }

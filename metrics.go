@@ -31,9 +31,9 @@ import (
 // the memory tables', and those of the tables that hold the highest
 // version written to a table. A key written twice
 // in one transaction counts once, as Badger commits it once. Keys dropped
-// from memory tables by DB.DropPrefix or DB.DropAll stop counting at the
-// drop when no write follows it before the next collection, and otherwise
-// when Badger next writes a memory table to a table. LevelSizes and
+// from memory tables by DB.DropPrefix or DB.DropAll keep counting until
+// Badger next writes a memory table to a table, or until the store is
+// opened again. LevelSizes and
 // NumTables come from the table index alone.
 type Metrics struct {
 	SizeLsm          int64          `json:"size_lsm"`
@@ -88,7 +88,7 @@ func (s *Store) CollectMetrics() *Metrics {
 		levelMap[t.Level] = lm
 		m.NumKeys += int64(t.KeyCount)
 	}
-	m.NumKeys += s.mem.pending(flushedVersion(tables), s.DB.MaxVersion)
+	m.NumKeys += s.mem.pending(flushedVersion(tables))
 	m.NumTables = len(tables)
 	m.NumLevels = len(levelMap)
 	for _, lm := range levelMap {
