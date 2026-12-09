@@ -1,12 +1,30 @@
 package store
 
 import (
+	"io/fs"
+	"path/filepath"
 	"runtime"
 
 	"github.com/dgraph-io/badger/v4"
 )
 
-// Metrics contains metadata about the store.
+// Metrics contains metadata about the store. Collecting them reads
+// Badger's table index and the sizes of the store's files; it reads no key.
+//
+// The sizes are the bytes the files take on disk: the blocks allocated to
+// them, which is what du counts, where the file system says (the apparent
+// size where it does not, as on Windows). Badger creates each value log
+// file at twice its maximum size and memory-maps its memory tables' logs,
+// both as sparse files, so their apparent sizes say nothing of the disk.
+// SizeLsm is the tables' files (.sst), SizeVLog the value log's (.vlog),
+// SizeTotal every file of the store's directory, the memory tables' logs
+// and the manifest included.
+//
+// NumKeys is an estimate, the sum of the key counts in Badger's table
+// index: every version of a key and every delete marker counts until a
+// compaction drops it, and the keys still in the memory tables count only
+// once those are written to a table. LevelSizes and NumTables come from
+// the same index.
 type Metrics struct {
 	SizeLsm          int64          `json:"size_lsm"`
 	SizeVLog         int64          `json:"size_vlog"`
@@ -32,40 +50,35 @@ type LevelMetrics struct {
 	Size      int64 `json:"size"`
 }
 
-// NewMetrics creates a basic Metrics with LSM and VLog sizes (backward compat).
+// NewMetrics creates a basic Metrics with the sizes of the database's
+// files, counted as CollectMetrics counts them (backward compat).
 func NewMetrics(db *badger.DB) *Metrics {
-	lsm, vlog := db.Size()
-	return &Metrics{
-		SizeLsm:  lsm,
-		SizeVLog: vlog,
-	}
+	m := &Metrics{}
+	m.SizeLsm, m.SizeVLog, m.SizeTotal = fileSizes(db.Opts())
+	return m
 }
 
 // CollectMetrics gathers comprehensive metrics from the store.
 func (s *Store) CollectMetrics() *Metrics {
-	lsm, vlog := s.DB.Size()
 	m := &Metrics{
-		SizeLsm:   lsm,
-		SizeVLog:  vlog,
-		SizeTotal: lsm + vlog,
 		PutOps:    s.putOps.Load(),
 		GetOps:    s.getOps.Load(),
 		DeleteOps: s.deleteOps.Load(),
 	}
+	m.SizeLsm, m.SizeVLog, m.SizeTotal = fileSizes(s.DB.Opts())
 
-	// Table info per level
+	// Table info per level, and the key count of every table.
 	tables := s.DB.Tables()
-	totalTables := 0
 	levelMap := make(map[int]LevelMetrics)
 	for _, t := range tables {
-		totalTables++
 		lm := levelMap[t.Level]
 		lm.Level = t.Level
 		lm.NumTables++
 		lm.Size += int64(t.OnDiskSize)
 		levelMap[t.Level] = lm
+		m.NumKeys += int64(t.KeyCount)
 	}
-	m.NumTables = totalTables
+	m.NumTables = len(tables)
 	m.NumLevels = len(levelMap)
 	for _, lm := range levelMap {
 		m.LevelSizes = append(m.LevelSizes, lm)
@@ -78,9 +91,6 @@ func (s *Store) CollectMetrics() *Metrics {
 		m.BlockCacheMisses = int64(bcm.Misses())
 	}
 
-	// Key count
-	m.NumKeys = s.countKeys()
-
 	// Disk usage
 	if s.Location != "" {
 		total, free, usedPct := getDiskUsage(s.Location)
@@ -92,23 +102,42 @@ func (s *Store) CollectMetrics() *Metrics {
 	return m
 }
 
-// countKeys counts the total number of keys in the store using a keys-only iteration.
-func (s *Store) countKeys() int64 {
-	var count int64
-	err := s.DB.View(func(txn *badger.Txn) error {
-		opts := badger.DefaultIteratorOptions
-		opts.PrefetchValues = false
-		it := txn.NewIterator(opts)
-		defer it.Close()
-		for it.Rewind(); it.Valid(); it.Next() {
-			count++
-		}
-		return nil
-	})
-	if err != nil {
-		s.Logger.Error("error counting keys: " + err.Error())
+// fileSizes walks the database's directories and adds up the bytes their
+// files take on disk: those of the tables, of the value log, and of every
+// file. A file removed during the walk (a table a compaction replaced) is
+// left out.
+func fileSizes(opts badger.Options) (lsm, vlog, total int64) {
+	if opts.InMemory {
+		return 0, 0, 0
 	}
-	return count
+	dirs := []string{opts.Dir}
+	if opts.ValueDir != "" && filepath.Clean(opts.ValueDir) != filepath.Clean(opts.Dir) {
+		dirs = append(dirs, opts.ValueDir)
+	}
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || !d.Type().IsRegular() {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return nil
+			}
+			n := allocatedBytes(info)
+			switch filepath.Ext(path) {
+			case ".sst":
+				lsm += n
+			case ".vlog":
+				vlog += n
+			}
+			total += n
+			return nil
+		})
+	}
+	return lsm, vlog, total
 }
 
 // getDiskUsage returns disk total, free, and used percentage for the given path.

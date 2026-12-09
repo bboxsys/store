@@ -2,7 +2,19 @@
 
 package store
 
-import "syscall"
+import (
+	"io/fs"
+	"syscall"
+)
+
+// allocatedBytes is the bytes of the blocks allocated to a file, which a
+// sparse file has fewer of than its size says.
+func allocatedBytes(info fs.FileInfo) int64 {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return int64(st.Blocks) * 512
+	}
+	return info.Size()
+}
 
 // getDiskUsagePlatform returns disk total, free, and used percentage using syscall.Statfs.
 func getDiskUsagePlatform(path string) (total uint64, free uint64, usedPct float64) {

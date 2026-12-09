@@ -338,7 +338,8 @@ func TestBackupAndLoadCountLikeTheirSiblings(t *testing.T) {
 	assert.Equal(t, int64(1), m.PutOps)
 	assert.Zero(t, m.GetOps)
 	assert.Zero(t, m.DeleteOps)
-	assert.Equal(t, int64(1), m.NumKeys)
+	keys, _ := liveKeys(t, restored)
+	assert.Equal(t, int64(1), keys)
 }
 
 func TestBackupOfEmptyStore(t *testing.T) {

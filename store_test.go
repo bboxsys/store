@@ -294,12 +294,21 @@ func TestScoped(t *testing.T) {
 }
 
 func TestCollectMetrics(t *testing.T) {
-	store := testOpen(t)
+	dir := t.TempDir()
+	store := openAt(t, dir)
 	putUsers(t, store)
 	m := store.CollectMetrics()
-	assert.Equal(t, int64(len(tcs)), m.NumKeys)
 	assert.Equal(t, int64(len(tcs)), m.PutOps)
-	assert.GreaterOrEqual(t, m.SizeTotal, int64(0))
+	assert.Zero(t, m.NumKeys, "keys still in the memory table are not counted")
+	assert.Positive(t, m.SizeTotal)
+
+	// Closed, the memory table is written to a table, which counts.
+	require.NoError(t, store.Close())
+	store = openAt(t, dir)
+	m = store.CollectMetrics()
+	assert.Equal(t, int64(len(tcs)), m.NumKeys)
+	assert.Equal(t, 1, m.NumTables)
+	assert.Positive(t, m.SizeLsm)
 }
 
 func TestInTimeRange(t *testing.T) {
