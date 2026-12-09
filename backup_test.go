@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"math/rand"
 	"strconv"
 	"strings"
@@ -715,34 +714,6 @@ func TestBackupAndLoadOnClosedStore(t *testing.T) {
 // backup (it refuses versions below the one it is asked to start from, and
 // the stream's own filter is not set) and checks that the store hears of
 // it. Badger itself logs each key, leaves it out and reports success.
-func TestBackupFailsOnAKeyBadgerSkips(t *testing.T) {
-	t.Parallel()
-	store := testOpen(t)
-	putUsers(t, store)
-
-	stream := store.DB.NewStream()
-	stream.NumGo = 1
-	read := rememberUnreadKeys(stream)
-	var out bytes.Buffer
-	_, err := stream.Backup(&out, math.MaxUint64)
-	require.NoError(t, err, "Badger reports success")
-	assert.Zero(t, out.Len(), "with no key in the backup")
-	counts, err := read()
-	assert.Error(t, err)
-	assert.Zero(t, counts.Keys, "a key not read is not counted")
-
-	// A stream that reads every key has nothing to report.
-	stream = store.DB.NewStream()
-	stream.NumGo = 1
-	read = rememberUnreadKeys(stream)
-	_, err = stream.Backup(&out, 0)
-	require.NoError(t, err)
-	assert.NotZero(t, out.Len())
-	counts, err = read()
-	assert.NoError(t, err)
-	assert.NotZero(t, counts.Keys)
-}
-
 func TestBackupFrameRoundTrip(t *testing.T) {
 	t.Parallel()
 	for _, size := range []int{0, 1, backupBlockSize - 1, backupBlockSize, backupBlockSize + 1, 5<<19 + 17} {

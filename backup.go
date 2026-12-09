@@ -1,16 +1,17 @@
 package store
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
-	"sync"
+	"slices"
 	"time"
 
 	"github.com/dgraph-io/badger/v4"
-	"github.com/dgraph-io/badger/v4/pb"
 )
 
 // A backup is Badger's backup stream inside a frame that lets Load tell a
@@ -41,7 +42,22 @@ const (
 	backupFrameBytes = 8  // a block's length and CRC
 	backupEndBytes   = 16 // the end marker
 
-	// loadPendingWrites is how many write batches Load keeps in flight.
+	// backupListBytes is the size at which a list of Badger's backup
+	// stream is ended, by BackupCounted as it reads and by Load as it hands
+	// a backup to Badger. One key's versions are never split, so a list can
+	// be longer.
+	backupListBytes = 1 << 20
+	// backupLists is how many lists BackupCounted keeps between its read
+	// and its writer: about 8 MiB.
+	backupLists = 8
+
+	// loadGroupBytes is how much of a backup Load hands Badger before it
+	// waits for those writes to be done, by the weight of the entries;
+	// loadEntryBytes is what an entry weighs on top of its encoded size.
+	loadGroupBytes = 32 << 20
+	loadEntryBytes = 512
+	// loadPendingWrites is how many write batches Badger's load keeps in
+	// flight within one group.
 	loadPendingWrites = 16
 )
 
@@ -90,7 +106,9 @@ func (store *Store) Backup(w io.Writer) error {
 // the snapshot is not restored.
 //
 // The backup is not compressed and w is written in blocks of about 1 MiB;
-// wrap w to compress or encrypt. Overwritten values that Badger has not
+// wrap w to compress or encrypt. BackupCounted reads on a goroutine of its
+// own while it writes, with at most about 8 MiB read and not yet written,
+// whatever the size of the store: a slow w holds the read back. Overwritten values that Badger has not
 // compacted away yet are written too, so a backup can be larger than the
 // live data. When BackupCounted returns an error, what w received is not a
 // backup and Load refuses it, and the counts are zero. It holds its read
@@ -109,25 +127,9 @@ func (store *Store) BackupCounted(w io.Writer) (BackupCounts, error) {
 	if err := bw.begin(); err != nil {
 		return BackupCounts{}, fmt.Errorf("store: backup: %w", err)
 	}
-
-	stream := store.DB.NewStream()
-	stream.LogPrefix = "store.Backup"
-	// Each of a stream's goroutines reads through a transaction of its own,
-	// begun at its own moment, so more than one of them would stitch the
-	// backup together from several snapshots.
-	stream.NumGo = 1
-	read := rememberUnreadKeys(stream)
-	if _, err := stream.Backup(bw, 0); err != nil {
-		// A stream whose writer fails stops its readers, and may report
-		// their "context canceled" in place of the writer's error.
-		if bw.err != nil {
-			err = bw.err
-		}
-		return BackupCounts{}, fmt.Errorf("store: backup: %w", err)
-	}
-	counts, err := read()
+	counts, err := store.writeStream(bw)
 	if err != nil {
-		return BackupCounts{}, fmt.Errorf("store: backup: a value could not be read: %w", err)
+		return BackupCounts{}, fmt.Errorf("store: backup: %w", err)
 	}
 	if err := bw.end(); err != nil {
 		return BackupCounts{}, fmt.Errorf("store: backup: %w", err)
@@ -136,6 +138,250 @@ func (store *Store) BackupCounted(w io.Writer) (BackupCounts, error) {
 	store.Logger.Info(fmt.Sprintf("store: backup of %d keys in %d bytes written in %s",
 		counts.Keys, bw.written, time.Since(started).Round(time.Millisecond)))
 	return counts, nil
+}
+
+// errUnreadValue is a value Badger could not read.
+var errUnreadValue = errors.New("store: the value log does not hold the value")
+
+// errBackupStopped ends the read of a backup whose writer failed.
+var errBackupStopped = errors.New("store: backup: stopped")
+
+// writeStream writes Badger's backup stream of the store to bw: the read
+// on a goroutine of its own, through one read transaction, and the writes
+// to bw on this one, with at most backupLists lists between the two. A
+// slow bw holds the read back.
+func (store *Store) writeStream(bw *backupWriter) (BackupCounts, error) {
+	free := make(chan []byte, backupLists)
+	for range backupLists {
+		free <- nil
+	}
+	full := make(chan []byte, backupLists)
+	stop := make(chan struct{})
+
+	var counts BackupCounts
+	var readErr error
+	go func() {
+		defer close(full)
+		counts, readErr = store.readStream(free, full, stop)
+	}()
+
+	var writeErr error
+	for list := range full {
+		if writeErr == nil {
+			if _, err := bw.Write(list); err != nil {
+				writeErr = err
+				close(stop)
+			}
+		}
+		if cap(list) > 2*backupListBytes {
+			list = nil // one key's long list: do not keep its memory
+		}
+		free <- list[:0] // never blocks: there are backupLists lists in all
+	}
+	if writeErr != nil {
+		return BackupCounts{}, writeErr
+	}
+	if readErr != nil {
+		return BackupCounts{}, readErr
+	}
+	return counts, nil
+}
+
+// readStream reads the store through one read transaction and sends it to
+// full as lists of Badger's backup stream, each in a buffer taken from
+// free, ended once it holds backupListBytes. It counts the live and
+// durable keys of its snapshot. It stops when stop is closed.
+//
+// What it writes for a key is what Badger's Stream.Backup writes: the
+// key's versions from the newest down to the first one that is deleted or
+// expired, or that discards the versions below it, which is followed by a
+// delete marker one version lower. A value Badger cannot read fails the
+// backup, where Badger's own stream would write it empty.
+func (store *Store) readStream(free <-chan []byte, full chan<- []byte, stop <-chan struct{}) (BackupCounts, error) {
+	var counts BackupCounts
+	err := store.DB.View(func(txn *badger.Txn) error {
+		opts := badger.DefaultIteratorOptions
+		opts.PrefetchValues = false
+		opts.AllVersions = true
+		it := txn.NewIterator(opts)
+		defer it.Close()
+
+		var list []byte // nil while no buffer is taken
+		take := func() error {
+			select {
+			case list = <-free:
+				list = append(list[:0], make([]byte, 8)...) // the list's length
+				return nil
+			case <-stop:
+				return errBackupStopped
+			}
+		}
+		send := func() error {
+			binary.LittleEndian.PutUint64(list, uint64(len(list)-8))
+			select {
+			case full <- list:
+				list = nil
+				return nil
+			case <-stop:
+				return errBackupStopped
+			}
+		}
+
+		var key []byte
+		ended := false // the versions left of key are not in the backup
+		for it.Rewind(); it.Valid(); it.Next() {
+			item := it.Item()
+			if bytes.Equal(item.Key(), key) {
+				if ended {
+					continue
+				}
+			} else {
+				key = append(key[:0], item.Key()...)
+				ended = false
+				if !item.IsDeletedOrExpired() {
+					counts.Keys++
+					if item.ExpiresAt() == 0 {
+						counts.Durable++
+					}
+				}
+			}
+			if list == nil {
+				if err := take(); err != nil {
+					return err
+				}
+			}
+
+			kv := streamKV{
+				key:       key,
+				userMeta:  item.UserMeta(),
+				version:   item.Version(),
+				expiresAt: item.ExpiresAt(),
+			}
+			gone := item.IsDeletedOrExpired()
+			if gone && !expired(kv.expiresAt) {
+				kv.meta = badgerBitDelete
+			}
+			discard := item.DiscardEarlierVersions()
+			if discard {
+				kv.meta |= badgerBitDiscardEarlierVersions
+			}
+			if gone {
+				list = kv.append(list)
+			} else if err := item.Value(func(val []byte) error {
+				// Badger logs a value it cannot read from the value log
+				// and hands out an empty one; only a value kept beside
+				// its key can be empty.
+				if len(val) == 0 && item.ValueSize() > 0 {
+					return errUnreadValue
+				}
+				kv.value = val
+				list = kv.append(list)
+				return nil
+			}); err != nil {
+				return fmt.Errorf("a value could not be read: %w", err)
+			}
+			if discard {
+				marker := streamKV{key: key, version: kv.version - 1, meta: badgerBitDelete, noUserMeta: true}
+				list = marker.append(list)
+			}
+			ended = gone || discard
+
+			if len(list)-8 >= backupListBytes {
+				if err := send(); err != nil {
+					return err
+				}
+			}
+		}
+		if list != nil && len(list) > 8 {
+			return send()
+		}
+		return nil
+	})
+	return counts, err
+}
+
+// expired reports whether a version with this expiry has expired, as
+// Badger decides it.
+func expired(expiresAt uint64) bool {
+	return expiresAt != 0 && expiresAt <= uint64(time.Now().Unix())
+}
+
+// Badger's meta bits a backup carries (badger/v4 value.go).
+const (
+	badgerBitDelete                 byte = 1 << 0
+	badgerBitDiscardEarlierVersions byte = 1 << 2
+)
+
+// streamKV is one entry of Badger's backup stream: a pb.KV, encoded as
+// protobuf by hand so that a list is built in one buffer.
+type streamKV struct {
+	key, value []byte
+	userMeta   byte
+	noUserMeta bool // the delete marker below a version that discards: no user meta at all
+	version    uint64
+	expiresAt  uint64
+	meta       byte
+}
+
+// append appends kv to list as one element of a KVList's repeated kv
+// field (field 1), with the KV's fields in the order and the form
+// Badger's Stream.Backup gives them: user meta and meta always one byte,
+// an empty value and zero numbers left out.
+func (kv streamKV) append(list []byte) []byte {
+	size := bytesField(len(kv.key))
+	if len(kv.value) > 0 {
+		size += bytesField(len(kv.value))
+	}
+	if !kv.noUserMeta {
+		size += bytesField(1)
+	}
+	if kv.version != 0 {
+		size += 1 + uvarintLen(kv.version)
+	}
+	if kv.expiresAt != 0 {
+		size += 1 + uvarintLen(kv.expiresAt)
+	}
+	size += bytesField(1)
+
+	list = append(list, 1<<3|2)
+	list = binary.AppendUvarint(list, uint64(size))
+	list = appendBytes(list, 1, kv.key)
+	if len(kv.value) > 0 {
+		list = appendBytes(list, 2, kv.value)
+	}
+	if !kv.noUserMeta {
+		list = append(list, 3<<3|2, 1, kv.userMeta)
+	}
+	if kv.version != 0 {
+		list = append(list, 4<<3|0)
+		list = binary.AppendUvarint(list, kv.version)
+	}
+	if kv.expiresAt != 0 {
+		list = append(list, 5<<3|0)
+		list = binary.AppendUvarint(list, kv.expiresAt)
+	}
+	return append(list, 6<<3|2, 1, kv.meta)
+}
+
+// bytesField is the encoded size of a bytes field of n bytes with a
+// one-byte tag.
+func bytesField(n int) int {
+	return 1 + uvarintLen(uint64(n)) + n
+}
+
+func appendBytes(b []byte, field byte, v []byte) []byte {
+	b = append(b, field<<3|2)
+	b = binary.AppendUvarint(b, uint64(len(v)))
+	return append(b, v...)
+}
+
+func uvarintLen(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
 }
 
 // Load reads a backup written by Backup into the store. It is the restore
@@ -155,6 +401,12 @@ func (store *Store) BackupCounted(w io.Writer) (BackupCounts, error) {
 // its directory and load into a new one. When Load returns nil the whole
 // backup is in the store and synced to disk.
 //
+// Load holds at most about 32 MiB of the backup in writes not yet in the
+// store, on top of the store's own memory tables, whatever the size of the
+// backup or of its lists: it reads the next part only once the writes of
+// the last one are done, so while Badger holds its writes back (level 0
+// full, say) Load waits rather than reading ahead.
+//
 // The restored store is the source as of its backup. TTLs are absolute
 // times, so a key that has expired since the backup is already gone. A
 // Sequence continues from the lease in the backup: it never repeats a
@@ -163,6 +415,11 @@ func (store *Store) BackupCounted(w io.Writer) (BackupCounts, error) {
 // not known to the restored store and can be handed out again. On a closed
 // store Load returns badger.ErrDBClosed.
 func (store *Store) Load(r io.Reader) error {
+	return store.load(r, loadGroupBytes)
+}
+
+// load is Load with the weight of a part given.
+func (store *Store) load(r io.Reader, groupBytes int64) error {
 	store.putOps.Add(1)
 	empty, err := store.isEmpty()
 	if err != nil {
@@ -176,11 +433,19 @@ func (store *Store) Load(r io.Reader) error {
 	if err := br.begin(); err != nil {
 		return err
 	}
-	if err := store.DB.Load(br, loadPendingWrites); err != nil {
-		if br.err != nil {
-			return br.err
+	lists := newListReader(br, groupBytes)
+	for !lists.done {
+		// Each Load writes one part and returns once its writes are done.
+		lists.group = 0
+		if err := store.DB.Load(lists, loadPendingWrites); err != nil {
+			if lists.err != nil {
+				return lists.err
+			}
+			return fmt.Errorf("store: load: %w", err)
 		}
-		return fmt.Errorf("store: load: %w", err)
+		if lists.err != nil {
+			return lists.err
+		}
 	}
 	if !br.done {
 		return fmt.Errorf("%w: it was not read to its end", ErrInvalidBackup)
@@ -211,54 +476,183 @@ func (store *Store) isEmpty() (bool, error) {
 	return empty, err
 }
 
-// rememberUnreadKeys makes stream keep the first error of reading a key
-// and count the live keys it writes, and returns the function that reports
-// both once the stream has run.
-//
-// A Badger stream logs a key it cannot turn into a list (a value missing
-// from the value log, say) and goes on to the next, so a backup of a
-// damaged store would come out short and report success. The stream calls
-// KeyToListWithThreadId in place of KeyToList when asked to; this one calls
-// the KeyToList that Stream.Backup installs and keeps what it returns.
-//
-// The iterator a stream hands KeyToList stands on the key's newest version
-// in the stream's snapshot, which is the version a store loaded from the
-// backup shows a reader: the key is live there when that version is
-// neither deleted nor expired.
-func rememberUnreadKeys(stream *badger.Stream) func() (BackupCounts, error) {
-	var mu sync.Mutex
-	var first error
-	var counts BackupCounts
-	stream.UseKeyToListWithThreadId = true
-	stream.KeyToListWithThreadId = func(key []byte, itr *badger.Iterator, _ int) (*pb.KVList, error) {
-		item := itr.Item()
-		live := !item.IsDeletedOrExpired()
-		durable := live && item.ExpiresAt() == 0
-		list, err := stream.KeyToList(key, itr)
-		mu.Lock()
-		defer mu.Unlock()
+// listReader hands badger.DB.Load the backup stream of a backup in parts:
+// it reads Badger's lists from the checked stream one entry at a time,
+// whatever their size, and gives them again as lists of about
+// backupListBytes, until the entries of this part weigh limit;
+// then it returns io.EOF, and the next part starts when group is reset.
+// An entry weighs its size and loadEntryBytes, about what Badger holds for
+// it until it is written.
+type listReader struct {
+	in      *bufio.Reader
+	br      *backupReader
+	inList  uint64 // bytes left of the list being read
+	out     []byte // the list being built: its length, then its entries
+	pending []byte // what Read has yet to hand out of the last list built
+	group   int64  // weight of the entries of this part
+	limit   int64  // the weight at which a part ends
+	done    bool   // the stream has ended, at the end of a list
+	err     error
+}
+
+func newListReader(br *backupReader, limit int64) *listReader {
+	return &listReader{in: bufio.NewReaderSize(br, 64<<10), br: br, limit: limit}
+}
+
+// Read implements io.Reader for badger.DB.Load.
+func (lr *listReader) Read(p []byte) (int, error) {
+	for len(lr.pending) == 0 {
+		if lr.err != nil {
+			return 0, lr.err
+		}
+		if lr.done || lr.group >= lr.limit {
+			return 0, io.EOF
+		}
+		if err := lr.fill(); err != nil {
+			lr.err = err
+			return 0, err
+		}
+	}
+	n := copy(p, lr.pending)
+	lr.pending = lr.pending[n:]
+	return n, nil
+}
+
+// fill builds the next list into pending; nothing when the stream has
+// ended.
+func (lr *listReader) fill() error {
+	if cap(lr.out) > 2*backupListBytes {
+		lr.out = nil
+	}
+	lr.out = append(lr.out[:0], make([]byte, 8)...)
+	for len(lr.out)-8 < backupListBytes && lr.group < lr.limit {
+		more, err := lr.next()
 		if err != nil {
-			if first == nil {
-				first = err
+			return err
+		}
+		if !more {
+			break
+		}
+	}
+	if len(lr.out) > 8 {
+		binary.LittleEndian.PutUint64(lr.out, uint64(len(lr.out)-8))
+		lr.pending = lr.out
+	}
+	return nil
+}
+
+// next copies the stream's next entry to out, or reports that the stream
+// has ended.
+func (lr *listReader) next() (bool, error) {
+	for {
+		if lr.inList == 0 {
+			var head [8]byte
+			n, err := io.ReadFull(lr.in, head[:])
+			if n == 0 && errors.Is(err, io.EOF) {
+				lr.done = true
+				return false, nil
 			}
-			return list, err
+			if err != nil {
+				return false, lr.failed(err)
+			}
+			lr.inList = binary.LittleEndian.Uint64(head[:])
+			continue
 		}
-		if live {
-			counts.Keys++
+		tag, err := lr.uvarint()
+		if err != nil {
+			return false, err
 		}
-		if durable {
-			counts.Durable++
+		field, wire := tag>>3, tag&7
+		switch wire {
+		case 0:
+			if _, err := lr.uvarint(); err != nil {
+				return false, err
+			}
+		case 1, 5:
+			n := uint64(8)
+			if wire == 5 {
+				n = 4
+			}
+			if err := lr.copyN(n, false); err != nil {
+				return false, err
+			}
+		case 2:
+			n, err := lr.uvarint()
+			if err != nil {
+				return false, err
+			}
+			if field != 1 {
+				if err := lr.copyN(n, false); err != nil {
+					return false, err
+				}
+				continue
+			}
+			lr.out = append(lr.out, 1<<3|2)
+			lr.out = binary.AppendUvarint(lr.out, n)
+			if err := lr.copyN(n, true); err != nil {
+				return false, err
+			}
+			lr.group += int64(n) + loadEntryBytes
+			return true, nil
+		default:
+			return false, fmt.Errorf("%w: its stream is damaged", ErrInvalidBackup)
 		}
-		return list, err
 	}
-	stream.FinishThread = func(int) (*pb.KVList, error) {
-		return &pb.KVList{}, nil
+}
+
+// uvarint reads a varint of the list being read.
+func (lr *listReader) uvarint() (uint64, error) {
+	var v uint64
+	for shift := 0; ; shift += 7 {
+		if lr.inList == 0 || shift > 63 {
+			return 0, fmt.Errorf("%w: its stream is damaged", ErrInvalidBackup)
+		}
+		b, err := lr.in.ReadByte()
+		if err != nil {
+			return 0, lr.failed(err)
+		}
+		lr.inList--
+		v |= uint64(b&0x7f) << shift
+		if b < 0x80 {
+			return v, nil
+		}
 	}
-	return func() (BackupCounts, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		return counts, first
+}
+
+// copyN reads n bytes of the list being read, onto out when keep is set.
+// It grows out as the bytes arrive, so a length that the stream does not
+// back allocates nothing.
+func (lr *listReader) copyN(n uint64, keep bool) error {
+	if n > lr.inList {
+		return fmt.Errorf("%w: its stream is damaged", ErrInvalidBackup)
 	}
+	for n > 0 {
+		c := int(min(n, backupBlockSize))
+		if keep {
+			lr.out = slices.Grow(lr.out, c)
+			if _, err := io.ReadFull(lr.in, lr.out[len(lr.out):len(lr.out)+c]); err != nil {
+				return lr.failed(err)
+			}
+			lr.out = lr.out[:len(lr.out)+c]
+		} else if _, err := lr.in.Discard(c); err != nil {
+			return lr.failed(err)
+		}
+		lr.inList -= uint64(c)
+		n -= uint64(c)
+	}
+	return nil
+}
+
+// failed tells why the stream could not be read: the frame's own error, or
+// a stream that ends inside a list.
+func (lr *listReader) failed(err error) error {
+	if lr.br.err != nil {
+		return lr.br.err
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%w: its stream ends inside a list", ErrInvalidBackup)
+	}
+	return err
 }
 
 // backupWriter frames what Badger's backup writes to it.
