@@ -167,9 +167,97 @@ func TestMemWritesAreBounded(t *testing.T) {
 		require.LessOrEqual(t, len(m.marks), memMarksMax)
 	}
 	m.note(store, 7, 5) // a version below the last mark's joins it
-	assert.Equal(t, int64(writes*memMarkEntries+5), m.pending(0))
-	assert.Equal(t, int64(memMarkEntries+5), m.pending(writes-1), "only the newest mark is above")
-	assert.Zero(t, m.pending(writes))
+	live := func() uint64 { return writes }
+	assert.Equal(t, int64(writes*memMarkEntries+5), m.pending(0, live))
+	assert.Equal(t, int64(memMarkEntries+5), m.pending(writes-1, live), "only the newest mark is above")
+	assert.Zero(t, m.pending(writes, live))
 	m.note(store, writes+1, 0)
-	assert.Zero(t, m.pending(0), "nothing written, nothing noted")
+	assert.Zero(t, m.pending(0, live), "nothing written, nothing noted")
+
+	for v := uint64(1); v <= 3; v++ {
+		m.note(store, writes+v*memMarkEntries, memMarkEntries)
+	}
+	assert.Equal(t, int64(2*memMarkEntries), m.pending(writes, func() uint64 { return writes + 2*memMarkEntries }),
+		"a mark above the highest version Badger holds was dropped")
+	assert.Zero(t, m.pending(0, func() uint64 { return 0 }))
+}
+
+// estimateAround writes with write, then reads the estimate before and
+// after a reopen, and the keys a reader sees.
+func estimateAround(t *testing.T, options Options, write func(store *Store)) (exact, before, after int64) {
+	t.Helper()
+	options.Location = t.TempDir()
+	options.Logger = quietLogger{}
+	store, err := NewStore(&options)
+	require.NoError(t, err)
+	write(store)
+	exact, _ = liveKeys(t, store)
+	before = store.CollectMetrics().NumKeys
+	require.NoError(t, store.Close())
+	store, err = NewStore(&options)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	after = store.CollectMetrics().NumKeys
+	t.Logf("exact %d, estimate %d before a reopen and %d after", exact, before, after)
+	return exact, before, after
+}
+
+// TestCollectMetricsCountsAKeyWrittenTwiceOnce writes a key many times in
+// one transaction, through Update and through DeleteKeys: Badger commits
+// its last write alone, and so the estimate counts one.
+func TestCollectMetricsCountsAKeyWrittenTwiceOnce(t *testing.T) {
+	t.Parallel()
+	exact, before, after := estimateAround(t, Options{}, func(store *Store) {
+		for round := 0; round < 20; round++ {
+			require.NoError(t, store.Update(func(tx *Tx) error {
+				for i := 0; i < 100; i++ {
+					if err := tx.Put(fmt.Sprintf("doc:%02d:%03d", round, i), []byte("v")); err != nil {
+						return err
+					}
+					if err := tx.Put("count", []byte(fmt.Sprint(i))); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+		}
+		var gone [][]byte
+		for i := 0; i < 50; i++ {
+			gone = append(gone, []byte("doc:00:000"), []byte(fmt.Sprintf("doc:01:%03d", i)))
+		}
+		require.NoError(t, store.DeleteKeys(gone))
+	})
+	require.Equal(t, int64(2000+1-51), exact)
+	assert.Equal(t, int64(20*101+51), before, "one entry per key a transaction wrote")
+	assert.InEpsilon(t, after, before, 0.10, "the same count before and after a reopen")
+	assert.InEpsilon(t, exact, before, 0.10, "before a reopen")
+}
+
+// TestCollectMetricsForgetsADroppedMemoryTable drops, through Badger, keys
+// that were all in memory tables: Badger writes no table for them, and the
+// estimate no longer counts them.
+func TestCollectMetricsForgetsADroppedMemoryTable(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		drop func(store *Store) error
+	}{
+		{"prefix", func(store *Store) error { return store.DB.DropPrefix([]byte("seal_started:")) }},
+		{"all", func(store *Store) error { return store.DB.DropAll() }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			store := openAt(t, t.TempDir())
+			for i := 0; i < 2000; i++ {
+				require.NoError(t, store.PutOneRaw(fmt.Sprintf("seal_started:%06d", i), "x"))
+			}
+			require.Positive(t, store.CollectMetrics().NumKeys)
+			require.NoError(t, c.drop(store))
+			exact, _ := liveKeys(t, store)
+			require.Zero(t, exact)
+			m := store.CollectMetrics()
+			t.Logf("estimate %d, tables %d", m.NumKeys, len(store.DB.Tables()))
+			assert.Zero(t, m.NumKeys, "a dropped key is still counted")
+		})
+	}
 }

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"hash/maphash"
 	"sync"
 
 	"github.com/dgraph-io/badger/v4"
@@ -64,11 +65,28 @@ func (m *memWrites) note(store *Store, version uint64, n int64) {
 }
 
 // pending drops the marks Badger has written to a table, by the highest
-// version among the tables, and returns the entries of the others.
-func (m *memWrites) pending(flushed uint64) int64 {
+// version among the tables, and the marks above the highest version Badger
+// holds anywhere, and returns the entries of the others.
+//
+// A write is in a memory table once its commit returns, so a mark's version
+// is at most Badger's highest version from then on, until a drop
+// (DB.DropPrefix, DB.DropAll) empties the memory tables. A drop that leaves
+// no table above a mark's version and is not followed by another write
+// leaves the store's highest version below it: the mark is gone. live is
+// read under the lock, after every mark noted so far, so that a commit noted
+// meanwhile is not taken for dropped.
+func (m *memWrites) pending(flushed uint64, live func() uint64) int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.dropFlushed(flushed)
+	if len(m.marks) > 0 {
+		top := live()
+		k := len(m.marks)
+		for k > 0 && m.marks[k-1].version > top {
+			k--
+		}
+		m.marks = m.marks[:k]
+	}
 	var n int64
 	for _, mark := range m.marks {
 		n += mark.entries
@@ -94,6 +112,42 @@ func flushedVersion(tables []badger.TableInfo) uint64 {
 	}
 	return v
 }
+
+// keySet counts the distinct keys one transaction writes: Badger commits
+// only the last write of a key written twice. It holds a hash of each key,
+// not the key: two keys of one transaction that share a hash count once, an
+// error far below the estimate's.
+type keySet struct {
+	first  uint64 // the first key's hash, before the map is needed
+	n      int64
+	hashes map[uint64]struct{}
+}
+
+var keySeed = maphash.MakeSeed()
+
+func (s *keySet) addString(key string) { s.add(maphash.String(keySeed, key)) }
+
+func (s *keySet) addBytes(key []byte) { s.add(maphash.Bytes(keySeed, key)) }
+
+func (s *keySet) add(h uint64) {
+	switch {
+	case s.n == 0:
+		s.first, s.n = h, 1
+	case s.n == 1 && s.hashes == nil:
+		if h == s.first {
+			return
+		}
+		s.hashes = map[uint64]struct{}{s.first: {}, h: {}}
+		s.n = 2
+	default:
+		if _, ok := s.hashes[h]; !ok {
+			s.hashes[h] = struct{}{}
+			s.n++
+		}
+	}
+}
+
+func (s *keySet) len() int64 { return s.n }
 
 // update runs fn in DB.Update and notes the entries fn says it wrote once
 // the commit succeeds.

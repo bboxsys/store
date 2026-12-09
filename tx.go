@@ -19,8 +19,9 @@ import (
 type Tx struct {
 	txn   *badger.Txn
 	store *Store
-	count int64 // entries written, as Badger counts them
-	size  int64 // their bytes, as Badger estimates them
+	count int64  // entries written, as Badger counts them
+	size  int64  // their bytes, as Badger estimates them
+	keys  keySet // the keys written: what the commit holds
 }
 
 // ErrStop ends a Scan early without an error: a scan callback returns it
@@ -41,7 +42,7 @@ func (store *Store) Update(fn func(tx *Tx) error) error {
 	return store.update(func(txn *badger.Txn) (int64, error) {
 		tx := newTx(txn, store)
 		err := fn(tx)
-		return tx.count - txnMarkerEntries, err
+		return tx.keys.len(), err
 	})
 }
 
@@ -128,11 +129,13 @@ func (tx *Tx) Delete(key string) error {
 }
 
 // counted adds a write Badger accepted to what the transaction holds.
-// Badger counts every write, a key written twice included.
+// Badger counts every write against its limits, a key written twice
+// included, but commits only the last write of each key.
 func (tx *Tx) counted(key string, n int, err error) error {
 	if err == nil {
 		tx.count++
 		tx.size += tx.store.EntrySize(key, n)
+		tx.keys.addString(key)
 	}
 	return err
 }

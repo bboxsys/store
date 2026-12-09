@@ -847,24 +847,24 @@ func (store *Store) DeleteKeys(keysForDelete [][]byte) error {
 	// a fresh transaction below and discarding via the closure ensures the
 	// replacement transaction is cleaned up too, not just the first one.
 	defer func() { txn.Discard() }()
-	var n int64 // deletes in txn
+	var keys keySet // the keys txn deletes; a key named twice commits once
 	for _, key := range keysForDelete {
 		err := txn.Delete(key)
 		if err == badger.ErrTxnTooBig {
 			store.Logger.Info("got badger.ErrTxnTooBig - committing and creating new transaction")
-			if err := store.commit(txn, n); err != nil {
+			if err := store.commit(txn, keys.len()); err != nil {
 				return err
 			}
 			txn = store.DB.NewTransaction(true)
-			n = 0
+			keys = keySet{}
 			err = txn.Delete(key)
 		}
 		if err != nil {
 			return err
 		}
-		n++
+		keys.addBytes(key)
 	}
-	return store.commit(txn, n)
+	return store.commit(txn, keys.len())
 }
 
 // DeleteByMeta deletes every key whose user meta byte equals meta, then runs
