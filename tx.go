@@ -43,9 +43,9 @@ func (store *Store) Update(fn func(tx *Tx) error) error {
 	})
 }
 
-// txnMarker is what Badger counts against a new read-write transaction
-// before its first write: one entry and the bytes of the marker it commits
-// with ("!badger!txn" and ten bytes).
+// txnMarkerEntries and txnMarkerBytes are what Badger counts against a new
+// read-write transaction before its first write: one entry and the bytes
+// of the marker it commits with ("!badger!txn" and ten bytes).
 const (
 	txnMarkerEntries = 1
 	txnMarkerBytes   = int64(len("!badger!txn") + 10)
