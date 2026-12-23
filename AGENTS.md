@@ -101,6 +101,13 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
   -- every consumer implements it.
 - No geo code here: haversine/radius helpers belong to the consumer.
 
+## Architecture views
+
+The store's architecture (keys, reads and writes, transactions, backup,
+metrics, limits) is drawn in the viewer in `bboxsys/platform`, under
+`architecture/src/model/store/`. A change here that alters a guarantee, a
+limit or the key layout is followed by a change to that model.
+
 ## Build and test
 
 ```

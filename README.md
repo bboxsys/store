@@ -71,6 +71,10 @@ zerolog, tagged with `Options.Application` and `Options.Component`.
   sequences, key segments, backup and restore, metrics.
 - [Benchmarks](BENCHMARKS.md): running them and comparing against a
   baseline.
+- [Architecture views](https://github.com/bboxsys/platform/tree/main/architecture):
+  an interactive viewer of how the store works, beside the platform's and
+  the UI kit's. Its model of the store is
+  `architecture/src/model/store/` in `bboxsys/platform`.
 
 ## Development
 
