@@ -329,10 +329,16 @@ func TestInTimeRange(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			assert.Equal(t, c.want, inTimeRange(key, c.tr))
+			assert.Equal(t, c.want, inTimeRange(key, c.tr, globalTimeField))
+			// The same times in an account-scoped key are one segment on.
+			assert.Equal(t, c.want, inTimeRange("acct:"+key, c.tr, scopedTimeField))
 		})
 	}
-	assert.False(t, inTimeRange("malformed", TimeRange{Start: base}))
+	assert.False(t, inTimeRange("malformed", TimeRange{Start: base}, globalTimeField))
+	// A scoped key read as a global one has its prefix where the start should
+	// be, and a global key read as a scoped one its end.
+	assert.False(t, inTimeRange("acct:"+key, TimeRange{Start: base}, globalTimeField))
+	assert.False(t, inTimeRange(key, TimeRange{End: base.Add(time.Hour)}, scopedTimeField))
 }
 
 func jsonUnmarshal(data []byte, v interface{}) error {

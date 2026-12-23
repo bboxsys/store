@@ -197,6 +197,31 @@ type Filter struct {
 }
 ```
 
+### Time Ranges
+
+A key can carry a record's start and end as milliseconds, in the two
+segments after its prefix: `prefix:startMillis:endMillis`, or
+account-scoped `{accountID}:{prefix}:startMillis:endMillis`. A `TimeRange`
+in a query then keeps the records whose start is not before `Start` and
+whose end is not after `End`; a zero `Start` or `End` is no bound.
+
+```go
+// Trips that lie inside one day, for one account
+var trips []Trip
+err := s.ListScopedWithQuery(accountID, &store.Query{
+    Prefix:    "trip",
+    TimeRange: store.TimeRange{Start: dayStart, End: dayEnd},
+}, &trips)
+
+// Stored under a key that carries both times
+key := fmt.Sprintf("%d:%d", trip.Start.UnixMilli(), trip.End.UnixMilli())
+err = s.PutScoped(accountID, "trip", key, &trip)
+```
+
+Every query method honors the range: `GetWithQuery` and
+`ListScopedWithQuery`, the streams and the counts, global and scoped. A key
+that does not carry the two times never matches a range.
+
 ### Filtered Queries
 
 ```go
@@ -287,6 +312,8 @@ s.GetScopedStream(w, &wg, accountID, &store.Query{
 })
 wg.Wait()
 ```
+
+A stream returns nothing, so a scoped stream given an account ID or a prefix that is empty or contains `:` writes an empty array and logs the error, where the other scoped methods return it.
 
 The stream runs on a goroutine of its own. The method adds it to `wg` and marks it done when it ends, so the caller only waits: a `wg.Add` of its own would leave `Wait` blocked forever. The stream writes a valid JSON array (`[{...},{...}]`) directly to the writer. Limit and offset are applied during iteration so only the requested page is serialized.
 

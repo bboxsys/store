@@ -9,7 +9,11 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
 - The key layout is a cross-consumer CONTRACT -- do not change it:
   global `{prefix}:{key}`, account-scoped `{accountID}:{prefix}:{key}`
   (built by `ScopedKey`/`ScopedPrefix`). Time-range queries additionally
-  assume keys shaped `prefix:startMillis:endMillis`.
+  assume keys shaped `prefix:startMillis:endMillis`, account-scoped
+  `{accountID}:{prefix}:startMillis:endMillis`: `inTimeRange` is told
+  which segment the start is in (`globalTimeField`, `scopedTimeField`).
+  Every query method honors `Query.TimeRange`: `GetWithQuery`, the
+  streams, the counts and their scoped forms. A new one does too.
 - Values are raw JSON. `Get` and `GetWithQuery` (and the scoped lists over
   them) unmarshal each stored value separately and append it to the
   caller's slice; only `GetByMeta` concatenates the stored bytes into one
@@ -20,7 +24,13 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
   `Get`/`GetWithQuery` take the prefix VERBATIM (caller includes the
   trailing `:`); `GetStream`/`GetCount`/`GetOneByFilter*` append `:`
   themselves (caller must NOT include it). All `*Scoped*` methods take
-  bare prefixes with no colons.
+  bare prefixes with no colons, and refuse an account ID or a prefix that
+  is empty or contains `:` (`validScopeComponent`, `errInvalidScope`):
+  a colon there would move the segment boundaries and could cross a
+  tenant. The scoped streams return nothing, so they refuse by writing
+  `[]` and logging the error (`refuseStream`). A new scoped method checks
+  the same way (`TestScopeInjectionGuard`,
+  `TestScopedStreamsRefuseAnInvalidScope`).
 - `Limit`/`Offset` are honored by `GetWithQuery`/`ListScopedWithQuery`,
   `GetStream`/`GetScopedStream` and `GetStreamProjected`/
   `GetScopedStreamProjected`. `GetCount`/`GetScopedCount` ignore them and

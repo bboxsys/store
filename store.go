@@ -419,7 +419,13 @@ type Filter struct {
 	Value string `json:"value"`
 }
 
-// TimeRange bounds a query by the start/end timestamps encoded in keys.
+// TimeRange bounds a query by the start and end times a key carries as
+// milliseconds, in the two segments after its prefix:
+// "prefix:startMillis:endMillis", or account-scoped
+// "accountID:prefix:startMillis:endMillis". A key matches when its start is
+// not before Start and its end is not after End; a zero Start or End is no
+// bound. Every query method honors it: GetWithQuery, the streams, the counts
+// and their scoped forms. A key without those segments never matches.
 type TimeRange struct {
 	Start time.Time `json:"start"`
 	End   time.Time `json:"end"`
@@ -490,6 +496,11 @@ func (store *Store) Get(prefix string, v interface{}) error {
 // query.Filters (and the time range, if set) into v, honoring query.Offset and
 // query.Limit for pagination.
 func (store *Store) GetWithQuery(query *Query, v interface{}) error {
+	return store.getWithQuery(query, v, globalTimeField)
+}
+
+// getWithQuery is GetWithQuery with the key segment a time range starts at.
+func (store *Store) getWithQuery(query *Query, v interface{}, timeField int) error {
 	appender, err := newSliceAppender(v)
 	if err != nil {
 		return err
@@ -502,7 +513,7 @@ func (store *Store) GetWithQuery(query *Query, v interface{}) error {
 		skipped := 0
 		for it.Seek(p); it.ValidForPrefix(p); it.Next() {
 			item := it.Item()
-			if (query.TimeRange != TimeRange{}) && !inTimeRange(string(item.Key()), query.TimeRange) {
+			if (query.TimeRange != TimeRange{}) && !inTimeRange(string(item.Key()), query.TimeRange, timeField) {
 				continue
 			}
 			// Peek the value to evaluate filters without copying rejected values.
@@ -568,8 +579,14 @@ func (store *Store) GetByMeta(meta byte, v interface{}) error {
 }
 
 // GetStream writes a JSON array of matching values to w on a goroutine that
-// is tracked by wg. Query.Prefix is scanned as "prefix:".
+// is tracked by wg. Query.Prefix is scanned as "prefix:". Filters, the time
+// range, Offset and Limit are honored.
 func (store *Store) GetStream(w io.Writer, wg *sync.WaitGroup, query *Query) {
+	store.getStream(w, wg, query, globalTimeField)
+}
+
+// getStream is GetStream with the key segment a time range starts at.
+func (store *Store) getStream(w io.Writer, wg *sync.WaitGroup, query *Query, timeField int) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -577,6 +594,7 @@ func (store *Store) GetStream(w io.Writer, wg *sync.WaitGroup, query *Query) {
 			it := txn.NewIterator(badger.DefaultIteratorOptions)
 			defer it.Close()
 			prefix := []byte(fmt.Sprintf("%s:", query.Prefix))
+			ranged := query.TimeRange != TimeRange{}
 			written := 0
 			skipped := 0
 			write := func(b []byte) error {
@@ -588,6 +606,9 @@ func (store *Store) GetStream(w io.Writer, wg *sync.WaitGroup, query *Query) {
 			}
 			for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
 				item := it.Item()
+				if ranged && !inTimeRange(string(item.Key()), query.TimeRange, timeField) {
+					continue
+				}
 				val, err := item.ValueCopy(nil)
 				if err != nil {
 					// The array is already open; close it so the client at
@@ -629,13 +650,19 @@ func (store *Store) GetStream(w io.Writer, wg *sync.WaitGroup, query *Query) {
 // bytes to emit and whether to include the item (false skips it) -- typically a
 // projection to a few fields (for example map markers: id/lat/lon) so the wire
 // payload is a fraction of the full documents. Emitted bytes must be valid
-// JSON. Filters, Offset, and Limit are honored as in GetStream.
+// JSON. Filters, the time range, Offset, and Limit are honored as in GetStream.
 //
 // This uses a single iterator deliberately: benchmarks showed Badger's parallel
 // Stream framework is slower and allocates ~20x more memory for prefix scans of
 // our size (it targets full-DB backup across many SSTables), so the lean
 // single-iterator scan wins here.
 func (store *Store) GetStreamProjected(w io.Writer, wg *sync.WaitGroup, query *Query, transform func(value []byte) ([]byte, bool)) {
+	store.getStreamProjected(w, wg, query, transform, globalTimeField)
+}
+
+// getStreamProjected is GetStreamProjected with the key segment a time range
+// starts at.
+func (store *Store) getStreamProjected(w io.Writer, wg *sync.WaitGroup, query *Query, transform func(value []byte) ([]byte, bool), timeField int) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -643,6 +670,7 @@ func (store *Store) GetStreamProjected(w io.Writer, wg *sync.WaitGroup, query *Q
 			it := txn.NewIterator(badger.DefaultIteratorOptions)
 			defer it.Close()
 			prefix := []byte(fmt.Sprintf("%s:", query.Prefix))
+			ranged := query.TimeRange != TimeRange{}
 			written := 0
 			skipped := 0
 			write := func(b []byte) error {
@@ -653,7 +681,11 @@ func (store *Store) GetStreamProjected(w io.Writer, wg *sync.WaitGroup, query *Q
 				return err
 			}
 			for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
-				val, err := it.Item().ValueCopy(nil)
+				item := it.Item()
+				if ranged && !inTimeRange(string(item.Key()), query.TimeRange, timeField) {
+					continue
+				}
+				val, err := item.ValueCopy(nil)
 				if err != nil {
 					_ = write([]byte("]"))
 					return err
@@ -694,13 +726,24 @@ func (store *Store) GetStreamProjected(w io.Writer, wg *sync.WaitGroup, query *Q
 }
 
 // GetScopedStreamProjected streams an account-scoped prefix with a projection.
-// See GetStreamProjected.
+// See GetStreamProjected. An account ID or prefix that is empty or contains
+// ':' is refused as in GetScopedStream.
 func (store *Store) GetScopedStreamProjected(w io.Writer, wg *sync.WaitGroup, accountID string, query *Query, transform func(value []byte) ([]byte, bool)) {
-	store.GetStreamProjected(w, wg, scopedQueryNoTrailingColon(accountID, query), transform)
+	if !validScopeComponent(accountID) || !validScopeComponent(query.Prefix) {
+		store.refuseStream(w, wg, "GetScopedStreamProjected")
+		return
+	}
+	store.getStreamProjected(w, wg, scopedQueryNoTrailingColon(accountID, query), transform, scopedTimeField)
 }
 
-// GetCount returns the number of values under "prefix:" matching the filters.
+// GetCount returns the number of values under "prefix:" matching the filters
+// and the time range. Offset and Limit do not apply to a count.
 func (store *Store) GetCount(query *Query) (int, error) {
+	return store.getCount(query, globalTimeField)
+}
+
+// getCount is GetCount with the key segment a time range starts at.
+func (store *Store) getCount(query *Query, timeField int) (int, error) {
 	count := 0
 	err := store.DB.View(func(txn *badger.Txn) error {
 		opts := badger.DefaultIteratorOptions
@@ -708,7 +751,11 @@ func (store *Store) GetCount(query *Query) (int, error) {
 		it := txn.NewIterator(opts)
 		defer it.Close()
 		prefix := []byte(fmt.Sprintf("%s:", query.Prefix))
+		ranged := query.TimeRange != TimeRange{}
 		for it.Seek(prefix); it.ValidForPrefix(prefix); it.Next() {
+			if ranged && !inTimeRange(string(it.Item().Key()), query.TimeRange, timeField) {
+				continue
+			}
 			if len(query.Filters) == 0 {
 				count++
 				continue
@@ -974,8 +1021,20 @@ func matchesFilters(val []byte, filters []*Filter) bool {
 	return true
 }
 
-// inTimeRange expects keys of the form "prefix:startMillis:endMillis".
-func inTimeRange(key string, timeRange TimeRange) bool {
+// The segment of a key a time range starts at: its start time, with its end
+// time in the next one. A global key is "prefix:startMillis:endMillis"; an
+// account-scoped one has the account ID in front.
+const (
+	globalTimeField = 1
+	scopedTimeField = 2
+)
+
+// inTimeRange reports whether the times a key carries fall inside timeRange:
+// its start not before the range's Start, its end not after the range's End.
+// first is the segment the key's start time is in (globalTimeField or
+// scopedTimeField). A bound whose segment is missing or is not a number
+// refuses the key.
+func inTimeRange(key string, timeRange TimeRange, first int) bool {
 	kfields := strings.Split(key, ":")
 	parse := func(i int) (time.Time, bool) {
 		if i >= len(kfields) {
@@ -990,13 +1049,13 @@ func inTimeRange(key string, timeRange TimeRange) bool {
 	hasStart := timeRange.Start != time.Time{}
 	hasEnd := timeRange.End != time.Time{}
 	if hasStart {
-		startTime, ok := parse(1)
+		startTime, ok := parse(first)
 		if !ok || startTime.Before(timeRange.Start) {
 			return false
 		}
 	}
 	if hasEnd {
-		endTime, ok := parse(2)
+		endTime, ok := parse(first + 1)
 		if !ok || endTime.After(timeRange.End) {
 			return false
 		}
@@ -1080,12 +1139,32 @@ func (store *Store) ListScopedWithQuery(accountID string, query *Query, v interf
 		Offset:    query.Offset,
 		TimeRange: query.TimeRange,
 	}
-	return store.GetWithQuery(scopedQuery, v)
+	return store.getWithQuery(scopedQuery, v, scopedTimeField)
 }
 
-// GetScopedStream streams values for an account-scoped prefix.
+// GetScopedStream streams values for an account-scoped prefix. An account ID
+// or prefix that is empty or contains ':' is refused like every other scoped
+// method refuses it, but a stream returns nothing: the reader gets an empty
+// array and the error goes to the log.
 func (store *Store) GetScopedStream(w io.Writer, wg *sync.WaitGroup, accountID string, query *Query) {
-	store.GetStream(w, wg, scopedQueryNoTrailingColon(accountID, query))
+	if !validScopeComponent(accountID) || !validScopeComponent(query.Prefix) {
+		store.refuseStream(w, wg, "GetScopedStream")
+		return
+	}
+	store.getStream(w, wg, scopedQueryNoTrailingColon(accountID, query), scopedTimeField)
+}
+
+// refuseStream answers a scoped stream whose account ID or prefix is not
+// valid, without reading a key: an empty JSON array on the goroutine wg
+// tracks, as a stream that matched nothing would write, and errInvalidScope
+// in the log.
+func (store *Store) refuseStream(w io.Writer, wg *sync.WaitGroup, method string) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = w.Write([]byte("[]"))
+		store.Logger.Error(fmt.Sprintf("%s error: %v", method, errInvalidScope))
+	}()
 }
 
 // GetScopedCount returns the count of items for an account-scoped prefix.
@@ -1093,7 +1172,7 @@ func (store *Store) GetScopedCount(accountID string, query *Query) (int, error) 
 	if !validScopeComponent(accountID) || !validScopeComponent(query.Prefix) {
 		return 0, errInvalidScope
 	}
-	return store.GetCount(scopedQueryNoTrailingColon(accountID, query))
+	return store.getCount(scopedQueryNoTrailingColon(accountID, query), scopedTimeField)
 }
 
 // DeleteScopedByPrefix deletes all values for an account-scoped prefix.
