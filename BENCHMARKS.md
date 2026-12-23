@@ -54,13 +54,13 @@ trust small deltas.
 We tried backing large scans with Badger's parallel `Stream` framework
 (`db.NewStream`). Benchmarked head-to-head against the existing single-iterator
 `GetScopedStream`, it was **slower and far heavier** at our scan sizes: at
-n=10,000 it took ~8ms vs ~3.3ms and allocated ~351MB vs ~4.2MB (about 19x); at
-n=100,000 it only matched on time while allocating ~783MB vs ~40MB. Badger's
-Stream targets full-database backup/restore across many SSTables, and its
-z.Buffer + protobuf round-trip overhead dominates prefix scans of our size. The
-lean single-iterator scan wins, so `GetStreamProjected` uses a single iterator.
-If a genuinely huge (millions of keys) export path ever appears, re-benchmark
-Stream for that specific case.
+n=10,000 it took ~8ms vs ~3.3ms and allocated ~351MB vs ~4.2MB (about 84x); at
+n=100,000 it only matched on time while allocating ~783MB vs ~40MB (about 20x).
+Badger's Stream targets full-database backup/restore across many SSTables, and
+its z.Buffer + protobuf round-trip overhead dominates prefix scans of our size.
+The lean single-iterator scan wins, so `GetStreamProjected` uses a single
+iterator. If a genuinely huge (millions of keys) export path ever appears,
+re-benchmark Stream for that specific case.
 
 ## Baseline (reference only; hardware-dependent)
 

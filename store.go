@@ -632,7 +632,7 @@ func (store *Store) GetStream(w io.Writer, wg *sync.WaitGroup, query *Query) {
 // JSON. Filters, Offset, and Limit are honored as in GetStream.
 //
 // This uses a single iterator deliberately: benchmarks showed Badger's parallel
-// Stream framework is slower and allocates ~19x more memory for prefix scans of
+// Stream framework is slower and allocates ~20x more memory for prefix scans of
 // our size (it targets full-DB backup across many SSTables), so the lean
 // single-iterator scan wins here.
 func (store *Store) GetStreamProjected(w io.Writer, wg *sync.WaitGroup, query *Query, transform func(value []byte) ([]byte, bool)) {

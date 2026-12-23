@@ -90,7 +90,16 @@ err := s.GetOne("sensor:s1", &sensor)
 version, err := s.GetOneRaw("config:version")
 
 // Check if a key exists (without reading the value)
-exists, err := s.GetKeyExists("sensor:s1")
+var exists bool
+err = s.View(func(tx *store.Tx) error {
+    var err error
+    exists, err = tx.Has("sensor:s1")
+    return err
+})
+
+// Read a flag: true only when the stored value is the text "true",
+// false for any other value and for a missing key
+on, err := s.GetKeyExists("flag:on")
 ```
 
 ### Delete an Object
@@ -149,15 +158,17 @@ prefix := store.ScopedPrefix("acct_abc123", "sensor")
 
 ### Nested Prefixes
 
-You can use composite prefixes to add structure:
+You can nest a name under a prefix to add structure. The scoped methods
+refuse a prefix that contains `:`, so the nested name goes at the front of
+the key:
 
 ```go
 // Store media items scoped by source
-s.PutScoped(accountID, "media:camera-roll", itemID, &item)
+s.PutScoped(accountID, "media", store.JoinKey("camera-roll", itemID), &item)
 // Key: "acct_abc123:media:camera-roll:item-xyz"
 
 // List all items from one source
-s.ListScoped(accountID, "media:camera-roll", &items)
+s.Get(store.ScopedPrefix(accountID, "media")+"camera-roll:", &items)
 
 // List all media items across all sources
 s.ListScoped(accountID, "media", &items)
@@ -201,9 +212,11 @@ err := s.GetWithQuery(&store.Query{
 
 ### Paginated Queries
 
-`Limit` and `Offset` are honored ONLY by the streaming readers
-(`GetStream` / `GetScopedStream`). `GetWithQuery` and `ListScopedWithQuery`
-ignore them and return every match, so paginated endpoints must stream:
+`Limit` and `Offset` are honored by `GetWithQuery` and
+`ListScopedWithQuery`, and by the streaming readers (`GetStream`,
+`GetScopedStream`, `GetStreamProjected`, `GetScopedStreamProjected`).
+`GetCount` and `GetScopedCount` ignore them and count every match. A
+paginated endpoint streams the page and counts the total:
 
 ```go
 // Page 2 (offset 50, 50 items) written as a JSON array to w.
@@ -240,7 +253,7 @@ var sensor Sensor
 filters := []store.Filter{
     {Path: "name", Value: "Dock Temp"},
 }
-err := s.GetOneByFilter("sensor:", &filters, &sensor)
+err := s.GetOneByFilter("sensor", &filters, &sensor)
 
 // Account-scoped variant
 err = s.GetScopedByFilter(accountID, "sensor", &filters, &sensor)
@@ -257,10 +270,8 @@ func (srv *Server) GetSensors(w http.ResponseWriter, r *http.Request) {
     w.Header().Set("Content-Type", "application/json")
 
     var wg sync.WaitGroup
-    wg.Add(1)
-
     s.GetStream(w, &wg, &store.Query{
-        Prefix: "sensor:",
+        Prefix: "sensor",
         Limit:  100,
     })
 
@@ -269,7 +280,6 @@ func (srv *Server) GetSensors(w http.ResponseWriter, r *http.Request) {
 
 // Account-scoped streaming
 var wg sync.WaitGroup
-wg.Add(1)
 s.GetScopedStream(w, &wg, accountID, &store.Query{
     Prefix: "sensor",
     Limit:  100,
@@ -278,7 +288,7 @@ s.GetScopedStream(w, &wg, accountID, &store.Query{
 wg.Wait()
 ```
 
-The stream writes a valid JSON array (`[{...},{...}]`) directly to the writer. Limit and offset are applied during iteration so only the requested page is serialized.
+The stream runs on a goroutine of its own. The method adds it to `wg` and marks it done when it ends, so the caller only waits: a `wg.Add` of its own would leave `Wait` blocked forever. The stream writes a valid JSON array (`[{...},{...}]`) directly to the writer. Limit and offset are applied during iteration so only the requested page is serialized.
 
 ---
 
@@ -289,12 +299,12 @@ Count items without loading them into memory.
 ```go
 // Count all sensors
 count, err := s.GetCount(&store.Query{
-    Prefix: "sensor:",
+    Prefix: "sensor",
 })
 
 // Count with filter
 count, err = s.GetCount(&store.Query{
-    Prefix: "sensor:",
+    Prefix: "sensor",
     Filters: []*store.Filter{
         {Path: "type", Value: "temperature"},
     },

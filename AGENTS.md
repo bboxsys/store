@@ -10,18 +10,21 @@ Full API reference: `docs/store-guide.md`. Read it before changing behavior.
   global `{prefix}:{key}`, account-scoped `{accountID}:{prefix}:{key}`
   (built by `ScopedKey`/`ScopedPrefix`). Time-range queries additionally
   assume keys shaped `prefix:startMillis:endMillis`.
-- Values are raw JSON. Multi-reads concatenate stored bytes into one
-  `[...]` buffer and unmarshal once into the caller's slice pointer;
-  filters are gjson paths with exact-string AND matching against the raw
-  bytes. Keep both properties -- consumers rely on them for performance.
+- Values are raw JSON. `Get` and `GetWithQuery` (and the scoped lists over
+  them) unmarshal each stored value separately and append it to the
+  caller's slice; only `GetByMeta` concatenates the stored bytes into one
+  `[...]` buffer and unmarshals once. Filters are gjson paths with
+  exact-string AND matching against the raw bytes. Keep the matching on raw
+  bytes -- consumers rely on it for performance.
 - Prefix-handling asymmetry (easy to break, hard to notice):
   `Get`/`GetWithQuery` take the prefix VERBATIM (caller includes the
   trailing `:`); `GetStream`/`GetCount`/`GetOneByFilter*` append `:`
   themselves (caller must NOT include it). All `*Scoped*` methods take
   bare prefixes with no colons.
-- `Limit`/`Offset` are honored ONLY by `GetStream`/`GetScopedStream`.
-  `GetWithQuery`/`ListScopedWithQuery` return every match. Paginated API
-  endpoints stream + `GetCount`.
+- `Limit`/`Offset` are honored by `GetWithQuery`/`ListScopedWithQuery`,
+  `GetStream`/`GetScopedStream` and `GetStreamProjected`/
+  `GetScopedStreamProjected`. `GetCount`/`GetScopedCount` ignore them and
+  count every match. Paginated API endpoints stream + `GetCount`.
 - There is no exported ErrNotFound: callers compare
   `badger.ErrKeyNotFound`. Multi-key writes that must land together go
   through `Store.Update` (`Tx`: Get, Put, Delete, Scan over raw bytes);
